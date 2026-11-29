@@ -4,11 +4,11 @@ import {test,after} from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {getAdapter} from '../../src/lib/db/driver.js';
 import {exportDb,importDb} from '../../src/lib/db/index.js';
-import {updateApiKey,deleteApiKey,getApiKeyById,validateApiKey} from '../../src/lib/db/repos/apiKeysRepo.js';
+import {updateApiKey,deleteApiKey,getApiKeys,getApiKeyById,validateApiKey} from '../../src/lib/db/repos/apiKeysRepo.js';
 import {initializeNodeKeyPolicy,createNodeKeyPolicy} from '../../src/lib/accounting/node-key-policy.js';
 import {classifyAccountingSecret} from '../../src/lib/accounting/request-boundary.js';
 import {assertAccountingKeyActivationAllowed} from '../../src/lib/accounting/node-key-policy.js';
-import {initializeNodeAttemptLedger} from '../../src/lib/accounting/node-attempt-ledger.js';
+import {createNodeAttemptLedger,initializeNodeAttemptLedger} from '../../src/lib/accounting/node-attempt-ledger.js';
 import {assertNoAccountingMutation} from '../../src/lib/accounting/mutation-barrier.js';
 import {assertAccountingHealthy} from '../../src/lib/accounting/process-state.js';
 assert.equal(process.env.BUDGET_DRIVER_SANDBOX,'1');assert.notEqual(fs.readlinkSync('/proc/self/ns/net'),process.env.BUDGET_OUTER_NET);
@@ -49,7 +49,6 @@ test('bound secret machine changes and delete refuse while metadata disable and 
 test('actual repository cannot reactivate internally retired key; complete history and retained terminal survive',async()=>{
  seed('retired','retired-secret');const policy=createNodeKeyPolicy(db);
  policy.save('retired',0,{weekly:'123',monthly:'456'});
- const {createNodeAttemptLedger}=await import('../../src/lib/accounting/node-attempt-ledger.js');
  const ledger=createNodeAttemptLedger(db);const now='2026-11-16T10:00:00.000Z';
  const original=ledger.prepare({attemptId:'retired-original',keyId:'retired',bindingGeneration:'1',provider:'fixture',model:'fixture',startedAt:now,price:{currency:'USD',unit:'USD/1M tokens',revision:'original',rates:{input:'1',output:'2'}}});
  policy.retire('retired',1);
@@ -67,19 +66,43 @@ test('actual repository cannot reactivate internally retired key; complete histo
  assert.equal(policy.validateExistingBindings().validatedBindings,2);
 });
 
+test('deleting a Budget key revokes access and removes it from key management while retaining usage',async()=>{
+ seed('deleted','delete-test-secret');const policy=createNodeKeyPolicy(db);
+ policy.save('deleted',0,{weekly:'123',monthly:'456'});
+ const ledger=createNodeAttemptLedger(db);
+ const now='2026-11-16T10:00:00.000Z';
+ const attempt=ledger.prepare({attemptId:'delete-inflight',keyId:'deleted',bindingGeneration:'1',provider:'fixture',model:'fixture',startedAt:now,price:{currency:'USD',unit:'USD/1M tokens',revision:'original',rates:{input:'1',output:'2'}}});
+ await assert.rejects(deleteApiKey('deleted'),e=>e.code==='budget_key_delete_requires_retirement');
+ assert.equal(policy.deleteAudited('deleted'),true);
+ assert.equal(policy.deleteAudited('deleted'),false);
+ assert.equal(await getApiKeyById('deleted'),null);
+ assert.equal(await updateApiKey('deleted',{isActive:true}),null);
+ assert.equal((await getApiKeys({includeDeleted:false})).some(key=>key.id==='deleted'),false);
+ assert.equal((await getApiKeys({includeDeleted:true})).some(key=>key.id==='deleted'),true);
+ assert.equal(await validateApiKey('delete-test-secret'),false);
+ assert.equal(policy.inspectRetirement('deleted').retirementEvent.action,'retire');
+ attempt.settle(null);
+ assert.deepEqual(ledger.totals('deleted',now),{weekly:'0',monthly:'0',unknown:1});
+ assert.ok(policy.validateExistingBindings().validatedBindings>=1);
+});
+
 test('activation guard stays inside caller transaction and does not commit or write',()=>{
  const changes=db.get('SELECT total_changes() AS n').n;
  db.transaction(()=>assertAccountingKeyActivationAllowed(db,'ordinary'));
  assert.equal(db.get('SELECT total_changes() AS n').n,changes);assertAccountingHealthy();
 });
 
-test('temporary barrier conservatively blocks unbound delete or rebinding too and partial schema cannot bypass',async()=>{
+test('ordinary delete works with the complete Budget schema; partial schema blocks it',async()=>{
  seed('unbound','unbound-secret');
- await assert.rejects(deleteApiKey('unbound'));await assert.rejects(updateApiKey('unbound',{key:'other'}));
- assert.equal((await updateApiKey('unbound',{name:'ordinary metadata'})).name,'ordinary metadata');
+ await assert.rejects(updateApiKey('unbound',{key:'other'}));
+ assert.equal(await deleteApiKey('unbound'),true);
+ assert.equal(await getApiKeyById('unbound'),null);
+ assert.equal(await validateApiKey('unbound-secret'),false);
+ assert.equal(await deleteApiKey('unbound'),false);
+ seed('partial','partial-secret');
  db.exec('DROP TABLE accounting_terminals_v1');db.exec('DROP TABLE accounting_attempts_v1');
- await assert.rejects(importDb({}));await assert.rejects(exportDb());await assert.rejects(deleteApiKey('unbound'));
- assert.ok(await getApiKeyById('unbound'));
+ await assert.rejects(importDb({}));await assert.rejects(exportDb());await assert.rejects(deleteApiKey('partial'));
+ assert.ok(await getApiKeyById('partial'));
 });
 
 for(const mode of ['partial','view','history','read','outside','faulted-absent'])test('activation refuses '+mode+' without repository writes or fault recovery',()=>{
@@ -88,7 +111,7 @@ for(const mode of ['partial','view','history','read','outside','faulted-absent']
  import {getAdapter} from '/app/src/lib/db/driver.js';
  import {updateApiKey,validateApiKey} from '/app/src/lib/db/repos/apiKeysRepo.js';
  import {initializeNodeKeyPolicy,createNodeKeyPolicy,assertAccountingKeyActivationAllowed} from '/app/src/lib/accounting/node-key-policy.js';
- import {initializeNodeAttemptLedger} from '/app/src/lib/accounting/node-attempt-ledger.js';
+ import {createNodeAttemptLedger,initializeNodeAttemptLedger} from '/app/src/lib/accounting/node-attempt-ledger.js';
  import {assertAccountingHealthy,faultAccounting} from '/app/src/lib/accounting/process-state.js';
  const db=await getAdapter();const mode=${JSON.stringify(mode)};
  try{

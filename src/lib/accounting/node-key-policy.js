@@ -32,6 +32,8 @@ const DEFS = {
   rotationReceipt: { method: 'get', sql: "SELECT value FROM kv WHERE scope = 'budgetKeyRotation' AND key = ?" },
   insertRotationReceipt: { method: 'run', sql: "INSERT INTO kv(scope, key, value) VALUES ('budgetKeyRotation', ?, ?)" },
   invalidEventId: { method: 'get', sql: "SELECT 1 AS invalid FROM accounting_admin_events_v1 WHERE typeof(key_id) <> 'text' OR key_id <= '' LIMIT 1" },
+  deletedKey: { method: 'get', sql: "SELECT 1 AS found FROM kv WHERE scope = 'deletedApiKeys' AND key = ?" },
+  markDeletedKey: { method: 'run', sql: "INSERT INTO kv(scope, key, value) VALUES ('deletedApiKeys', ?, ?)" },
   retireGeneration: { method: 'run', sql: 'UPDATE accounting_key_generations_v1 SET retired = 1 WHERE key_id = ? AND generation = ? AND retired = 0' },
   rotateKey: { method: 'run', sql: 'UPDATE apiKeys SET key = ? WHERE id = ? AND key = ? AND isActive = 1' },
   rotatePolicy: { method: 'run', sql: 'UPDATE accounting_key_policy_v1 SET fingerprint = ?, generation = ?, version = version + 1 WHERE key_id = ? AND version = ? AND retired = 0' },
@@ -289,26 +291,32 @@ export function createNodeKeyPolicy(adapter) {
   };
   // Single transition implementation shared by trusted internal fixtures and
   // authenticated public management. No method derives an actor from clients.
-  const retire = (keyId, expectedVersion, audited) => {
+  const retire = (keyId, expectedVersion, audited, remove = false) => {
     assertAccountingHealthy();
     id(keyId);
-    if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1) throw unavailable();
+    if (!remove && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) throw unavailable();
     const occurredAt = audited ? new Date().toISOString() : null;
     let collision = false;
-    transact(scope => {
+    const { value } = transact(scope => {
       const key = scope.keyById([keyId]);
+      if (remove && (!key || scope.deletedKey([keyId]))) return false;
       if (!key) throw unavailable();
-      const previous = readBinding(scope, key);
-      if (!previous || previous.version !== expectedVersion) { collision = true; return; }
-      if (previous.version >= Number.MAX_SAFE_INTEGER) throw unavailable();
+      const previous = readBinding(scope, key, remove);
+      if (!previous || (!remove && previous.version !== expectedVersion)) { collision = true; return false; }
       if (audited) timestamp(occurredAt);
-      if (scope.retireGeneration([keyId, previous.generation]).changes !== 1 ||
-          scope.retirePolicy([keyId, expectedVersion]).changes !== 1 || scope.disableKey([keyId]).changes !== 1) corrupt();
-      if (audited && scope.insertRetirementEvent([keyId, expectedVersion + 1, expectedVersion, previous.generation, occurredAt]).changes !== 1) corrupt();
-      readBinding(scope, scope.keyById([keyId]), true);
+      if (!previous.retired) {
+        const { version, generation } = previous;
+        if (version >= Number.MAX_SAFE_INTEGER) throw unavailable();
+        if (scope.retireGeneration([keyId, generation]).changes !== 1 ||
+            scope.retirePolicy([keyId, version]).changes !== 1 || scope.disableKey([keyId]).changes !== 1) corrupt();
+        if (audited && scope.insertRetirementEvent([keyId, version + 1, version, generation, occurredAt]).changes !== 1) corrupt();
+        readBinding(scope, scope.keyById([keyId]), true);
+      }
+      if (remove && scope.markDeletedKey([keyId, occurredAt]).changes !== 1) corrupt();
+      return true;
     });
     if (collision) throw conflict();
-    return Object.freeze({ retired: true });
+    return value;
   };
   const rotate = (keyId, expectedVersion, expectedSecret, replacementSecret, operationId) => {
     assertAccountingHealthy();
@@ -400,8 +408,10 @@ export function createNodeKeyPolicy(adapter) {
     },
     // Trusted internal primitive only; no production public caller may use this
     // unaudited seam. Route uses retireAudited after strict session/Origin gate.
-    retire(keyId, expectedVersion) { return retire(keyId, expectedVersion, false); },
-    retireAudited(keyId, expectedVersion) { return retire(keyId, expectedVersion, true); },
+    retire(keyId, expectedVersion) { retire(keyId, expectedVersion, false); return Object.freeze({ retired: true }); },
+    retireAudited(keyId, expectedVersion) { retire(keyId, expectedVersion, true); return Object.freeze({ retired: true }); },
+    // Keep the disabled row for historical fingerprint and ledger validation.
+    deleteAudited(keyId) { return retire(keyId, null, true, true); },
     resolve(presentedSecret) {
       assertAccountingHealthy();
       assertPresentedSecret(presentedSecret);

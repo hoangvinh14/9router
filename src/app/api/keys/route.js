@@ -14,7 +14,7 @@ export async function GET(request) {
     if (denied) return denied;
   }
   try {
-    const keys = await getApiKeys();
+    const keys = await getApiKeys({ includeDeleted: false });
     const view = budgetView ? keys.map(({ id, name, isActive }) => ({ id, name, isActive })) : keys.map(keyManagementView);
     return NextResponse.json({ keys: view }, { headers: { "cache-control": "no-store" } });
   } catch (error) {

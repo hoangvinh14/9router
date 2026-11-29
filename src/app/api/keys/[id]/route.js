@@ -1,3 +1,5 @@
+import { requireAccountingAdmin } from '@/lib/accounting/management-auth.js';
+import { getInstalledAccountingServices } from '@/lib/accounting/installed-service.js';
 import { keyManagementView } from '@/lib/accounting/key-management-view.js';
 import { NextResponse } from "next/server";
 import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
@@ -39,6 +41,7 @@ export async function PUT(request, { params }) {
     }
 
     const updated = await updateApiKey(id, updateData);
+    if (!updated) return NextResponse.json({ error: "Key not found" }, { status: 404 });
 
     return NextResponse.json({ key: keyManagementView(updated) }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
@@ -52,13 +55,28 @@ export async function DELETE(request, { params }) {
   try {
     const { id } = await params;
 
-    const deleted = await deleteApiKey(id);
+    let deleted;
+    try {
+      deleted = await deleteApiKey(id);
+    } catch (error) {
+      if (error?.code !== "budget_key_delete_requires_retirement") throw error;
+      const denied = await requireAccountingAdmin(request, true);
+      if (denied) return denied;
+      const { policy } = await getInstalledAccountingServices();
+      deleted = policy.deleteAudited(id);
+    }
     if (!deleted) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
 
     return NextResponse.json({ message: "Key deleted successfully" });
   } catch (error) {
+    if (error?.code === "api_key_accounting_unavailable") {
+      return NextResponse.json({ error: "Budget storage is unavailable. The key could not be deleted." }, { status: 503 });
+    }
+    if (error?.code === "api_key_accounting_conflict") {
+      return NextResponse.json({ error: "Key changed. Refresh the list and try again." }, { status: 409 });
+    }
     console.log("Error deleting key:", error);
     return NextResponse.json({ error: "Failed to delete key" }, { status: 500 });
   }
