@@ -1638,6 +1638,37 @@ if (stage === undefined) {
       assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000']);
     }, { fastPricing: true }));
 
+  test('Codex Chat accepts the Pi output limit and meters the native stream once', () =>
+    codexFixture(async ({ state, rows }) => {
+      const send = maxTokens => postResponses(new Request('https://fixture.invalid/v1/chat/completions', {
+        method: 'POST', headers: { authorization: 'Bearer fixture-client' },
+        body: JSON.stringify({
+          model: 'codex/gpt-6.2-sol', stream: true, stream_options: { include_usage: true },
+          max_tokens: maxTokens, reasoning_effort: 'low',
+          messages: [
+            { role: 'system', content: 'You are a coding assistant.' },
+            { role: 'user', content: [{ type: 'text', text: 'Reply only OK.' }] },
+          ],
+          tools: [{ type: 'function', function: {
+            name: 'read', description: 'Read a file', parameters: { type: 'object', properties: {} },
+          } }],
+        }),
+      }));
+      const invalid = await send(0);
+      assert.equal(invalid.status, 503);
+      assert.equal(state.wire.length, 0);
+      assert.equal(rows().attempts.length, 0);
+      const response = await send(128000);
+      const body = await response.text();
+      assert.equal(response.status, 200, body);
+      assert.ok(body.includes('data: [DONE]'));
+      assert.equal(state.wire.length, 1);
+      assert.equal(state.wire[0].body.max_tokens, undefined);
+      assert.equal(state.wire[0].body.max_output_tokens, undefined);
+      assert.equal(rows().attempts.length, 1);
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), [codexFixtureLimit]);
+    }));
+
   test('Codex Chat preserves multiline terminals and distinguishes cutoffs in JSON and SSE', async () => {
     let reason;
     const reply = () => {
