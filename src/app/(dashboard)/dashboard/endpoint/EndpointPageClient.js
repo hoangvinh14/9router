@@ -81,6 +81,7 @@ export default function APIPageClient({ machineId }) {
 
   // API key visibility toggle state
   const [visibleKeys, setVisibleKeys] = useState(new Set());
+  const [keyDeleteError, setKeyDeleteError] = useState("");
 
   // Client-side local/remote detection (UI hint only, not a security gate)
   const [isRemoteHost, setIsRemoteHost] = useState(false);
@@ -642,24 +643,29 @@ export default function APIPageClient({ machineId }) {
     }
   };
 
-  const handleDeleteKey = async (id) => {
+  const handleDeleteKey = (id) => {
+    setKeyDeleteError("");
     setConfirmState({
       title: "Delete API Key",
-      message: "Delete this API key?",
+      message: "Delete this API key? It will stop working. Any Budget history will be retained.",
       onConfirm: async () => {
         setConfirmState(null);
         try {
           const res = await fetch(`/api/keys/${id}`, { method: "DELETE" });
-          if (res.ok) {
-            setKeys(keys.filter((k) => k.id !== id));
-            setVisibleKeys(prev => {
-              const next = new Set(prev);
-              next.delete(id);
-              return next;
-            });
+          if (!res.ok) {
+            const body = await res.json().catch(() => null);
+            const message = typeof body?.error === "string" ? body.error : body?.error?.message;
+            setKeyDeleteError(message || "Failed to delete key. Try again.");
+            return;
           }
-        } catch (error) {
-          console.log("Error deleting key:", error);
+          setKeys(prev => prev.filter(key => key.id !== id));
+          setVisibleKeys(prev => {
+            const next = new Set(prev);
+            next.delete(id);
+            return next;
+          });
+        } catch {
+          setKeyDeleteError("Could not reach the server. Try again.");
         }
       }
     });
@@ -1016,6 +1022,12 @@ export default function APIPageClient({ machineId }) {
           </div>
         )}
 
+        {keyDeleteError && (
+          <div role="alert" className="mb-4">
+            <StatusAlert status={{ type: "error", message: keyDeleteError }} />
+          </div>
+        )}
+
         {keys.length === 0 ? (
           <div className="text-center py-12">
             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-primary/10 text-primary mb-4">
@@ -1109,6 +1121,7 @@ export default function APIPageClient({ machineId }) {
                     title={key.isActive ? "Pause key" : "Resume key"}
                   />
                   <button
+                    aria-label="Delete API key"
                     onClick={() => handleDeleteKey(key.id)}
                     className="p-2 hover:bg-red-500/10 rounded text-red-500 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-all"
                   >

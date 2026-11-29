@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
-import { assertNoAccountingMutation } from "../../accounting/mutation-barrier.js";
+import { CURRENT_ACCOUNTING_MARKERS, assertNoAccountingMutation, readAccountingMarkers } from "../../accounting/mutation-barrier.js";
 import { assertAccountingKeyActivationAllowed } from "../../accounting/node-key-policy.js";
+
+import { unavailable } from "../../accounting/attempt-payload.js";
+import { assertAccountingHealthy } from "../../accounting/process-state.js";
+
+const visibleKey = "NOT EXISTS (SELECT 1 FROM kv WHERE scope = 'deletedApiKeys' AND key = apiKeys.id)";
 
 function rowToKey(row) {
   if (!row) return null;
@@ -18,15 +24,15 @@ function rowToKey(row) {
   };
 }
 
-export async function getApiKeys() {
+export async function getApiKeys({ includeDeleted = true } = {}) {
   const db = await getAdapter();
-  const rows = db.all(`SELECT * FROM apiKeys ORDER BY createdAt ASC`);
+  const rows = db.all(`SELECT * FROM apiKeys ${includeDeleted ? "" : `WHERE ${visibleKey}`} ORDER BY createdAt ASC`);
   return rows.map(rowToKey);
 }
 
 export async function getApiKeyById(id) {
   const db = await getAdapter();
-  const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
+  const row = db.get(`SELECT * FROM apiKeys WHERE id = ? AND ${visibleKey}`, [id]);
   return rowToKey(row);
 }
 
@@ -64,7 +70,7 @@ export async function updateApiKey(id, data) {
   const db = await getAdapter();
   let result = null;
   db.transaction(() => {
-    const row = db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]);
+    const row = db.get(`SELECT * FROM apiKeys WHERE id = ? AND ${visibleKey}`, [id]);
     if (!row) return;
     const merged = { ...rowToKey(row), ...data };
     // Unqualified secret/machine rebinding is not authorized rotation. Keep
@@ -86,7 +92,27 @@ export async function deleteApiKey(id) {
   const db = await getAdapter();
   let deleted = false;
   db.transaction(() => {
-    assertNoAccountingMutation(db);
+    const row = db.get(`SELECT key FROM apiKeys WHERE id = ? AND ${visibleKey}`, [id]);
+    if (!row) return;
+    const markers = readAccountingMarkers(db);
+    if (markers.length) {
+      assertAccountingHealthy();
+      if (markers.length !== CURRENT_ACCOUNTING_MARKERS.length || !CURRENT_ACCOUNTING_MARKERS.every(
+        name => markers.some(marker => marker.name === name && marker.type === "table")
+      )) throw unavailable();
+      const fingerprint = createHash("sha256").update(row.key).digest("hex");
+      const referenced = db.get(
+        `SELECT 1 AS found FROM accounting_key_policy_v1 WHERE key_id = ? OR fingerprint = ?
+         UNION ALL SELECT 1 FROM accounting_key_generations_v1 WHERE key_id = ? OR fingerprint = ?
+         UNION ALL SELECT 1 FROM accounting_attempts_v1 WHERE key_id = ?
+         UNION ALL SELECT 1 FROM accounting_admin_events_v1 WHERE key_id = ?
+         LIMIT 1`,
+        [id, fingerprint, id, fingerprint, id, id]
+      );
+      if (referenced) throw Object.assign(new Error("Budget key requires audited deletion"), {
+        code: "budget_key_delete_requires_retirement",
+      });
+    }
     const res = db.run(`DELETE FROM apiKeys WHERE id = ?`, [id]);
     deleted = (res?.changes ?? 0) > 0;
   });

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {test,after} from 'node:test';
 import {spawnSync} from 'node:child_process';
+import {DELETE as removeKey,GET as getKey} from '../../src/app/api/keys/[id]/route.js';
 import {GET,POST,dynamic} from '../../src/app/api/keys/[id]/budget/retire/route.js';
 import {GET as lookupRotation,POST as rotate} from '../../src/app/api/keys/[id]/budget/rotate/route.js';
 import {keyManagementView} from '../../src/lib/accounting/key-management-view.js';
@@ -348,3 +349,30 @@ for (const interrupted of ['receipt-write', 'after-commit']) {
     }
   });
 }
+
+test('DELETE removes ordinary keys and requires a signed same-origin dashboard session for Budget keys',async()=>{
+ for (const id of ['delete-ordinary','delete-budget']) {
+  db.run('INSERT INTO apiKeys(id,key,isActive,createdAt) VALUES(?,?,1,?)',[id,id+'-fixture','2026-11-16T00:00:00.000Z']);
+ }
+ const policy=createNodeKeyPolicy(db);
+ policy.save('delete-budget',0,{weekly:'123',monthly:'456'});
+ const target=id=>({params:Promise.resolve({id})});
+ const request=(token='fixture-admin',origin='https://dashboard.invalid')=>{
+  const r=new Request('https://dashboard.invalid/api/keys/delete-budget',{method:'DELETE',headers:{origin}});
+  Object.defineProperty(r,'cookies',{value:{get:()=>token?{value:token}:undefined}});
+  return r;
+ };
+ assert.equal((await removeKey(request(),target('delete-ordinary'))).status,200);
+ assert.equal((await removeKey(request(null),target('delete-budget'))).status,401);
+ assert.equal((await removeKey(request('fixture-admin','https://other.invalid'),target('delete-budget'))).status,403);
+ assert.equal(await validateApiKey('delete-budget-fixture'),true);
+ assert.equal((await removeKey(request(),target('delete-budget'))).status,200);
+ assert.equal((await getKey(request(),target('delete-budget'))).status,404);
+ assert.equal((await removeKey(request(),target('delete-budget'))).status,404);
+ assert.equal(await validateApiKey('delete-budget-fixture'),false);
+ assert.equal(policy.inspectRetirement('delete-budget').policy.lifecycle,'retired');
+ const existingEvent=policy.inspectRetirement('target').retirementEvent;
+ assert.equal((await removeKey(request(),target('target'))).status,200);
+ assert.equal((await getKey(request(),target('target'))).status,404);
+ assert.deepEqual(policy.inspectRetirement('target').retirementEvent,existingEvent);
+});
