@@ -6,12 +6,12 @@ import { execSync, exec, spawn } from "child_process";
 import { promisify } from "util";
 import { execWithPassword } from "@/mitm/dns/dnsConfig";
 import { DATA_DIR } from "@/lib/dataDir.js";
+import { validateTailscaleBrowserUrl, extractTailscaleBrowserUrl } from "../../../shared/utils/tailscaleUrl.js";
 
 const execAsync = promisify(exec);
 
 const BIN_DIR = path.join(DATA_DIR, "bin");
 const IS_MAC = os.platform() === "darwin";
-const IS_LINUX = os.platform() === "linux";
 const IS_WINDOWS = os.platform() === "win32";
 const TAILSCALE_BIN = path.join(BIN_DIR, IS_WINDOWS ? "tailscale.exe" : "tailscale");
 
@@ -629,7 +629,7 @@ function getAuthUrlFromStatus() {
       encoding: "utf8", windowsHide: true, timeout: 2000
     });
     const j = JSON.parse(out);
-    if (j.AuthURL) return j.AuthURL;
+    if (j.AuthURL) return validateTailscaleBrowserUrl(j.AuthURL);
     return null;
   } catch { return null; }
 }
@@ -664,13 +664,10 @@ export function startLogin(hostname) {
     let resolved = false;
     let output = "";
 
-    const parseAuthUrl = (text) => {
-      const match = text.match(/https:\/\/login\.tailscale\.com\/a\/[a-zA-Z0-9]+/);
-      return match ? match[0] : null;
-    };
+    const parseAuthUrl = (text, final = false) => extractTailscaleBrowserUrl(text, { login: true, final });
 
     const finishWithUrl = (url, source) => {
-      if (resolved) return;
+      if (resolved || !validateTailscaleBrowserUrl(url)) return;
       resolved = true;
       clearTimeout(timeout);
       clearInterval(statusPoll);
@@ -705,21 +702,21 @@ export function startLogin(hostname) {
     child.stdout.on("data", handleData);
     child.stderr.on("data", handleData);
 
-    child.on("error", (err) => {
+    child.on("error", () => {
       if (resolved) return;
       resolved = true;
       clearTimeout(timeout);
       clearInterval(statusPoll);
-      console.error(`[Tailscale] login spawn error: ${err.message}`);
-      reject(err);
+      console.error("[Tailscale] login spawn failed");
+      reject(new Error("Tailscale login process failed"));
     });
 
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (resolved) return;
-      console.log(`[Tailscale] login exit code=${code}`);
+      console.log(`[Tailscale] login close code=${code}`);
       // Don't trust exit code alone — Win `tailscale up` exits 0 even when not logged in.
       // Let status poll continue until AuthURL appears or timeout.
-      const url = parseAuthUrl(output) || getAuthUrlFromStatus();
+      const url = parseAuthUrl(output, true) || getAuthUrlFromStatus();
       if (url) {
         finishWithUrl(url, "exit");
         return;
@@ -760,7 +757,7 @@ export async function startFunnel(port) {
       // --bg exits after setup, read actual hostname from status
       const url = getActualFunnelUrl() || getTailscaleFunnelUrl(port);
       if (url) resolve({ tunnelUrl: url });
-      else reject(new Error(`Tailscale funnel timed out: ${output.trim() || "no output"}`));
+      else reject(new Error("Tailscale funnel timed out"));
     }, 30000);
 
     // Always resolve via Self.DNSName to get the real hostname (avoids -1 suffix from conflicts)
@@ -775,12 +772,12 @@ export async function startFunnel(port) {
 
       // Wait for the enable URL to arrive in a later chunk
       if (funnelNotEnabled && !resolved) {
-        const enableMatch = output.match(/https:\/\/login\.tailscale\.com\/[^\s]+/);
-        if (enableMatch) {
+        const enableUrl = extractTailscaleBrowserUrl(output);
+        if (enableUrl) {
           resolved = true;
           clearTimeout(timeout);
           child.kill();
-          resolve({ funnelNotEnabled: true, enableUrl: enableMatch[0] });
+          resolve({ funnelNotEnabled: true, enableUrl });
           return;
         }
       }
@@ -796,21 +793,26 @@ export async function startFunnel(port) {
     child.stdout.on("data", handleData);
     child.stderr.on("data", handleData);
 
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (resolved) return;
       resolved = true;
       clearTimeout(timeout);
-      console.log(`[Tailscale] funnel exit code=${code} output="${output.trim().slice(0, 200)}"`);
+      console.log(`[Tailscale] funnel close code=${code}`);
+      const enableUrl = funnelNotEnabled && extractTailscaleBrowserUrl(output, { final: true });
+      if (enableUrl) {
+        resolve({ funnelNotEnabled: true, enableUrl });
+        return;
+      }
       const url = parseFunnelUrl() || getTailscaleFunnelUrl(port);
       if (url) resolve({ tunnelUrl: url });
-      else reject(new Error(`tailscale funnel failed (code ${code}): ${output.trim()}`));
+      else reject(new Error(`Tailscale funnel failed (code ${code})`));
     });
 
-    child.on("error", (err) => {
+    child.on("error", () => {
       if (resolved) return;
       resolved = true;
       clearTimeout(timeout);
-      reject(err);
+      reject(new Error("Tailscale funnel process failed"));
     });
   });
 }
