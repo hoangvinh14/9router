@@ -143,7 +143,10 @@ async function inlineRemoteImages(body, signal) {
 }
 
 function chatInput(model, body) {
-  if (Object.keys(body).some(key => !chatFields.has(key)) ||
+  // Codex OAuth rejects output limits. Accept the Chat client hint at ingress only.
+  const { max_tokens: maxTokens, ...request } = body;
+  if ((maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1)) ||
+      Object.keys(request).some(key => !chatFields.has(key)) ||
       (body.stream !== undefined && typeof body.stream !== 'boolean') ||
       (body.stream_options !== undefined && (body.stream !== true || !body.stream_options ||
         Object.keys(body.stream_options).length !== 1 || typeof body.stream_options.include_usage !== 'boolean')) ||
@@ -171,7 +174,7 @@ function chatInput(model, body) {
   }
   if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some(tool =>
     tool?.type !== 'function' || !functionName(tool.function?.name)))) throw unavailable();
-  return openaiToOpenAIResponsesRequest(model, body, true);
+  return openaiToOpenAIResponsesRequest(model, request, true);
 }
 
 function messagesInput(model, body) {
