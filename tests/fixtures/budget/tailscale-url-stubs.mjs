@@ -1,0 +1,11 @@
+const denied=()=>{throw Error('Unrelated Tailscale operation not admitted');};
+export const loadState=()=>null;
+export const generateShortId=()=> 'fixture';
+export const startDaemonWithPassword=async()=>{};
+export const isTailscaleLoggedInStrict=async()=>false;
+export const startLogin=async()=>({authUrl:'https://login.tailscale.com/a/privateFixtureToken'});
+export const getCachedPassword=()=>'';
+export const loadEncryptedPassword=async()=>'';
+export const initDbHooks=()=>{};
+export const getSettings=denied,updateSettings=denied,startFunnel=denied,stopFunnel=denied,isTailscaleRunning=denied,isTailscaleRunningStrict=denied,isTailscaleLoggedIn=denied,provisionCert=denied,waitForHealth=denied;
+export const HEALTH_CHECK=Object.freeze({});

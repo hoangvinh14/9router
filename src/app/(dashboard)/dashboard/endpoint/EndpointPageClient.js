@@ -20,6 +20,7 @@ import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
 import KeyAccessControls from "./components/KeyAccessControls";
 import AccountingStatus from "./components/AccountingStatus";
+import { validateTailscaleBrowserUrl, openTailscaleBrowserUrl } from "@/shared/utils/tailscaleUrl.js";
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -478,7 +479,9 @@ export default function APIPageClient({ machineId }) {
   // Show inline login button instead of auto-opening popup (browsers block popups
   // opened after async work because the user gesture is lost).
   const requestUserAuth = (url, label) => {
-    setTsAuthUrl(url);
+    const safeUrl = validateTailscaleBrowserUrl(url);
+    if (!safeUrl) throw new Error("Tailscale returned an invalid browser authorization URL");
+    setTsAuthUrl(safeUrl);
     setTsAuthLabel(label);
   };
 
@@ -886,7 +889,12 @@ export default function APIPageClient({ machineId }) {
                   <Button
                     size="sm"
                     icon="open_in_new"
-                    onClick={() => window.open(tsAuthUrl, "tailscale_auth", "width=600,height=700,noopener,noreferrer")}
+                    onClick={() => {
+                      if (!openTailscaleBrowserUrl(tsAuthUrl, (...args) => window.open(...args))) {
+                        clearUserAuth();
+                        setTsStatus({ type: "error", message: "Invalid Tailscale browser authorization URL" });
+                      }
+                    }}
                   >
                     {tsAuthLabel || "Open"}
                   </Button>

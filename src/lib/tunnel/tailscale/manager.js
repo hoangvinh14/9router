@@ -43,7 +43,7 @@ export async function enableTailscale(localPort = 20128) {
     if (!loggedIn) {
       const loginResult = await startLogin(tsHostname);
       if (loginResult.authUrl) {
-        console.log(`[Tailscale] needs login, authUrl=${loginResult.authUrl}`);
+        console.log("[Tailscale] needs browser login");
         return { success: false, needsLogin: true, authUrl: loginResult.authUrl };
       }
       console.log("[Tailscale] login resolved alreadyLoggedIn");
@@ -68,7 +68,7 @@ export async function enableTailscale(localPort = 20128) {
     throwIfCancelled(token);
 
     if (result.funnelNotEnabled) {
-      console.log(`[Tailscale] funnel not enabled, enableUrl=${result.enableUrl}`);
+      console.log("[Tailscale] funnel requires browser authorization");
       return { success: false, funnelNotEnabled: true, enableUrl: result.enableUrl };
     }
 
