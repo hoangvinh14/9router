@@ -3,6 +3,7 @@
 const ingress = new Map([
   ['/v1/messages', ['anthropic', 'claude', 'codex']],
   ['/v1/v1/messages', ['claude']],
+  ['/v1/responses/compact', ['codex']],
   ['/v1/responses', ['anthropic', 'claude', 'codex', 'openai']],
   ['/v1/chat/completions', ['anthropic', 'claude', 'codex', 'openai']],
 ]);

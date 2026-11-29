@@ -119,16 +119,17 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
   const codexMessagesAccounting = accounting?.provider === 'codex' && sourceFormat === FORMATS.CLAUDE &&
     clientRawRequest?.endpoint === '/v1/messages';
   const convertedCodex = codexChatAccounting || codexMessagesAccounting;
+  const codexCompact = provider === 'codex' && clientRawRequest?.endpoint === '/v1/responses/compact';
   const nativeCodexAccounting = provider === 'codex' && accounting?.provider === 'codex' &&
     accounting.stream === true && (convertedCodex ||
-      (sourceFormat === FORMATS.OPENAI_RESPONSES && clientRawRequest?.endpoint === '/v1/responses'));
+      (sourceFormat === FORMATS.OPENAI_RESPONSES && (clientRawRequest?.endpoint === '/v1/responses' || codexCompact)));
   const nativeClaudeOAuthAccounting = provider === 'claude' && accounting?.provider === 'claude';
   const claudeConversion = accounting?.convertedEndpoint && accounting.convertedEndpoint === clientRawRequest?.endpoint &&
     ((sourceFormat === FORMATS.OPENAI && clientRawRequest.endpoint === '/v1/chat/completions') ||
      (sourceFormat === FORMATS.OPENAI_RESPONSES && clientRawRequest.endpoint === '/v1/responses'));
   const nativeAnthropicAccounting = (provider === 'anthropic' || nativeClaudeOAuthAccounting) && (sourceFormat === FORMATS.CLAUDE || claudeConversion);
   if (accounting !== null && ((!nativeAnthropicAccounting && !nativeCodexAccounting && !nativeOpenAIAccounting) ||
-      (!claudeConversion && !convertedCodex && (accounting.nativeDefaults ? body.stream ?? false : body.stream) !== (accounting.stream === true)) || typeof accounting.prepare !== 'function' ||
+      (!claudeConversion && !convertedCodex && !codexCompact && (accounting.nativeDefaults ? body.stream ?? false : body.stream) !== (accounting.stream === true)) || typeof accounting.prepare !== 'function' ||
       headroomEnabled || pxpipeEnabled || (rtkEnabled && !nativeClaudeOAuthAccounting && !nativeCodexAccounting) ||
       cavemanEnabled || ponytailEnabled ||
       customPromptEnabled || providerThinking?.mode && providerThinking.mode !== 'auto')) {
@@ -140,8 +141,10 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     try {
       if (typeof accounting.validateInput !== 'function') throw new Error('missing profile validation');
       accountedInput = accounting.validateInput(body, codexChatAccounting);
-    } catch {
-      return { ...createErrorResult(503, 'Accounting profile unavailable'), accountingRefused: true };
+    } catch (error) {
+      const invalid = nativeCodexAccounting && error?.code === 'codex_budget_input';
+      if (invalid) log?.debug?.('CODEX', `Rejected request at admission | feature=${error.feature} | request=${reqTag}`);
+      return { ...createErrorResult(invalid ? 400 : 503, invalid ? error.message : 'Accounting profile unavailable'), accountingRefused: true };
     }
   }
 
@@ -240,8 +243,9 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
   }
 
   const reqLogger = await createRequestLogger(sourceFormat, targetFormat, model);
-  if (!claudeConversion && clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
-  if (!claudeConversion) reqLogger.logRawRequest(body);
+  const logNativePayload = !claudeConversion && !nativeCodexAccounting;
+  if (logNativePayload && clientRawRequest) reqLogger.logClientRawRequest(clientRawRequest.endpoint, clientRawRequest.body, clientRawRequest.headers);
+  if (logNativePayload) reqLogger.logRawRequest(body);
   log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
 
   // Native passthrough: CLI tool and provider are the same ecosystem
@@ -273,7 +277,7 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
   let customToolNames;
   if (passthrough) {
     log?.debug?.("PASSTHROUGH", `${clientTool} → ${provider} | native lossless`);
-    translatedBody = { ...((claudeConversion || convertedCodex || nativeOpenAIAccounting) ? accountedInput : body), model: stripThinkingSuffix(upstreamModel) };
+    translatedBody = { ...((claudeConversion || nativeCodexAccounting || nativeOpenAIAccounting) ? accountedInput : body), model: stripThinkingSuffix(upstreamModel) };
     if (provider === "codex" && !nativeCodexAccounting) {
       const suffixThinking = {};
       applyThinking(sourceFormat, upstreamModel, suffixThinking, provider);
@@ -534,7 +538,7 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     if (renamedToolNames?.size) {
       toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);
     }
-    if (!claudeConversion) reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
+    if (logNativePayload) reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
     if (ordinaryDispatchRefused()) {
       return { ...createErrorResult(503, 'Accounting unavailable for this request'), accountingRefused: true };
@@ -542,6 +546,10 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     if (accounting !== null) {
       // Do not feed accounting denial/storage failure into account cooldown or
       // outer retry. Transport outcome may be exposed/unknown, never replay.
+      if (nativeCodexAccounting && error?.code === 'codex_budget_input') {
+        log?.debug?.('CODEX', `Rejected request before dispatch | feature=${error.feature} | request=${reqTag}`);
+        return { ...createErrorResult(400, error.message), accountingRefused: true };
+      }
       return { ...createErrorResult(503, error?.code === 'budget_limit_reached' ? 'API key budget exhausted' : 'Accounting request unavailable'), accountingRefused: true };
     }
     trackPendingRequest(model, provider, connectionId, false, true);
@@ -642,7 +650,7 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     if (accountFallbackProof) return { ...createErrorResult(statusCode, 'Upstream overloaded'), accountFallbackProof };
     if (claudeConversion) return { ...createErrorResult(statusCode, 'Claude request failed'), accountingRefused: true };
     appendRequestLog({ model, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
-    saveRequestDetail(buildRequestDetail({
+    if (!nativeCodexAccounting) saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency: { ttft: 0, total: Date.now() - requestStartTime },
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
@@ -656,9 +664,9 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     if (log?.errorLine) {
       const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
+      log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}${nativeCodexAccounting ? "" : `\n    ${errMsg}`}`);
     }
-    reqLogger.logError(new Error(message), finalBody || translatedBody);
+    if (!nativeCodexAccounting) reqLogger.logError(new Error(message), finalBody || translatedBody);
     const failure = createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
     return accounting !== null ? { ...failure, accountingRefused: true } : failure;
   }
@@ -681,6 +689,10 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     if (!metered.success) return metered;
     return await handleForcedSSEToJson({ ...sharedCtx, providerResponse: metered.response, sourceFormat,
       targetFormat: providerResponseFormat, trackDone, appendLog, requireResponsesTerminal: true });
+  }
+  if (codexCompact && accountingAttempt) {
+    return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat,
+      targetFormat: providerResponseFormat, streamController, accountedCompact: true });
   }
   if (!nativeOpenAIAccounting && !clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
     const result = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });

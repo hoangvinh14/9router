@@ -16,4 +16,8 @@ export const stripModelContextMarker = model => ({ model });
 export const detectFormatByEndpoint = () => 'claude';
 export const extractTextContent = blocked;
 export const peekStreamForContent = blocked, reconstructStream = blocked, isNoRetryFinish = blocked;
-export const getCapabilitiesForModel = (_provider, model) => ({ vision: model === 'fixture-vision' });
+export const getCapabilitiesForModel = (_provider, model) => ({
+  vision: model === 'fixture-vision',
+  audioInput: model === 'fixture-media',
+  pdf: model === 'fixture-media',
+});

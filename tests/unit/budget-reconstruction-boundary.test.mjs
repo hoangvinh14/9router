@@ -12,10 +12,10 @@ initializeNodeKeyPolicy(db);initializeNodeAttemptLedger(db);createNodeKeyPolicy(
 after(()=>db.close());
 const {POST:compact}=await import('/app/src/app/api/v1/responses/compact/route.js');
 const {POST:gemini}=await import('/app/src/app/api/v1beta/models/[...path]/route.js');
-const request=(headers={},query='')=>({url:'https://fixture.invalid/v1beta/models/gemini:generateContent'+query,headers:new Headers(headers),json:()=>assert.fail('body before refusal')});
+const request=(headers={},query='')=>({method:'GET',url:'https://fixture.invalid/v1beta/models/gemini:generateContent'+query,headers:new Headers(headers),json:()=>assert.fail('body before refusal')});
 const params={params:Promise.resolve({path:['gemini:generateContent']})};
 
-test('actual compact and Gemini routes refuse all controlled credential forms before init parse or reconstruction',async()=>{
+test('non-POST compact and unsupported Gemini routes refuse controlled credentials before parsing',async()=>{
  for(const handler of [compact,gemini]){
   for(const headers of [{'authorization':'Bearer controlled'},{'x-api-key':'controlled'},{'x-goog-api-key':'controlled'}]){
    const result=await handler(request(headers),params);assert.equal(result.status,503);assert.equal(result.headers.get('cache-control'),'no-store');
@@ -33,6 +33,10 @@ test('Gemini native key selection cannot hide controlled google or query key beh
 test('ordinary and no-key reconstruction routes reach existing init instead of manufactured accounting permission',async()=>{
  for(const handler of [compact,gemini]){
   for(const req of [request(),request({'authorization':'Bearer ordinary'})]){
+   if (handler === compact) {
+    req.json = async () => ({ model: 'fixture', input: 'fixture' });
+    req.url = 'https://fixture.invalid/v1/responses/compact';
+   }
    await assert.rejects(handler(req,params),/fixture route downstream reached/);
   }
  }

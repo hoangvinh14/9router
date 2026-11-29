@@ -10,6 +10,7 @@ function isLLMProvider(id) {
   if (!p?.serviceKinds) return true;
   return p.serviceKinds.includes("llm");
 }
+import { nanoUsdToDecimal } from "@/lib/pricing/decimalMoney";
 import Badge from "./Badge";
 import Card from "./Card";
 import OverviewCards from "@/app/(dashboard)/dashboard/usage/components/OverviewCards";
@@ -119,7 +120,7 @@ function getGroupKey(item, keyField) {
   switch (keyField) {
     case "rawModel": return item.rawModel || "Unknown Model";
     case "accountName": return item.accountName || `Account ${item.connectionId?.slice(0, 8)}...` || "Unknown Account";
-    case "keyName": return item.apiKeyMasked ? `${item.keyName} (${item.apiKeyMasked})` : item.keyName || "Unknown Key";
+    case "keyName": return item.apiKeyKey || item.keyName || "Unknown Key";
     case "endpoint": return item.endpoint || "Unknown Endpoint";
     default: return item[keyField] || "Unknown";
   }
@@ -127,12 +128,13 @@ function getGroupKey(item, keyField) {
 
 function groupDataByKey(data, keyField) {
   if (!Array.isArray(data)) return [];
-  const groups = {};
+  const groups = Object.create(null);
   data.forEach((item) => {
     const gk = getGroupKey(item, keyField);
     if (!groups[gk]) {
       groups[gk] = {
         groupKey: gk,
+        label: keyField === "keyName" ? item.keyName : gk,
         summary: { requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, cost: 0, inputCost: 0, cachedCost: 0, outputCost: 0, lastUsed: null, pending: 0 },
         items: [],
       };
@@ -144,6 +146,9 @@ function groupDataByKey(data, keyField) {
     s.cachedTokens += item.cachedTokens || 0;
     s.totalTokens += item.totalTokens || 0;
     s.cost += item.cost || 0;
+    if (item.budget) {
+      s.budgetAmount = String(BigInt(s.budgetAmount || "0") + BigInt(item.budget.amountNanoUsd));
+    }
     s.inputCost += item.inputCost || 0;
     s.cachedCost += item.cachedCost || 0;
     s.outputCost += item.outputCost || 0;
@@ -203,7 +208,7 @@ const PERIODS = [
   { value: "all", label: "All" },
 ];
 
-export default function UsageStats({ period: periodProp, setPeriod: setPeriodProp, hidePeriodSelector = false } = {}) {
+export default function UsageStats({ period: periodProp, setPeriod: setPeriodProp, hidePeriodSelector = false, keyId = null } = {}) {
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -213,13 +218,16 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [fetching, setFetching] = useState(false);
-  const [tableView, setTableView] = useState("model");
+  const [tableView, setTableView] = useState(keyId ? "apiKey" : "model");
   const [viewMode, setViewMode] = useState("costs");
   const [providers, setProviders] = useState([]);
   const [periodLocal, setPeriodLocal] = useState("today");
   const isInitialLoad = useRef(true);
   const hasLoadedStats = useRef(false);
+  const [revision, setRevision] = useState(0);
   const period = periodProp ?? periodLocal;
+  const budgetPeriod = period.startsWith("budget-");
+  const usageScope = new URLSearchParams({ scope: "overview", period, ...(keyId ? { keyId } : {}) }).toString();
   const setPeriod = setPeriodProp ?? setPeriodLocal;
 
   // Fetch connected providers once, deduplicate by provider type
@@ -265,24 +273,29 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       setFetching(true);
     }
 
-    fetch(`/api/usage/stats?period=${period}`)
+    const controller = new AbortController();
+    fetch(`/api/usage/stats?${usageScope}`, { signal: controller.signal })
       .then((r) => r.ok ? r.json() : null)
       .then((data) => {
-        if (data) {
+        if (data && !controller.signal.aborted) {
           hasLoadedStats.current = true;
-          setStats((prev) => ({ ...prev, ...data }));
+          setStats(data);
         }
       })
       .catch(() => {})
       .finally(() => {
-        setLoading(false);
-        setFetching(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setFetching(false);
+        }
       });
-  }, [period]);
+    return () => controller.abort();
+  }, [usageScope, revision]);
 
   // SSE connection - real-time updates for activeRequests + recentRequests only
   useEffect(() => {
-    const es = new EventSource("/api/usage/stream");
+    const es = new EventSource("/api/usage/stream?scope=overview");
+    es.addEventListener("refresh", () => setRevision(value => value + 1));
 
     es.onmessage = (e) => {
       try {
@@ -295,7 +308,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
             activeRequests: data.activeRequests,
             recentRequests: data.recentRequests,
             errorProvider: data.errorProvider,
-            pending: data.pending,
+            pending: data.pending ?? prev.pending,
           };
         });
         if (hasLoadedStats.current) setLoading(false);
@@ -399,7 +412,16 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           ),
           renderDetailCells: (item) => (
             <>
-              <td className="px-6 py-3 font-medium font-mono text-xs">{item.apiKeyMasked || item.keyName}</td>
+              <td className="px-6 py-3 text-xs">
+                {item.keyName}
+                {item.budget && (
+                  <span className="block text-text-muted">
+                    Budget ${nanoUsdToDecimal(item.budget.amountNanoUsd)} · {fmt(item.budget.requests)} attempts
+                    {item.budget.unknownAttempts > 0 && ` · ${fmt(item.budget.unknownAttempts)} missing usage`}
+                    {item.budget.estimatedAttempts > 0 && ` · ${fmt(item.budget.estimatedAttempts)} estimated`}
+                  </span>
+                )}
+              </td>
               <td className="px-6 py-3">{item.rawModel}</td>
               <td className="px-6 py-3"><Badge variant="neutral" size="sm">{item.provider}</Badge></td>
               <td className="px-6 py-3 text-right">{fmt(item.requests)}</td>
@@ -468,6 +490,14 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         </div>
       )}
 
+      {!loading && stats.budgetStatus === "unavailable" && <p role="status" className="text-sm text-text-muted">Budget usage is unavailable.</p>}
+      {!loading && keyId && <a href="/dashboard/usage?tab=overview" className="self-start text-sm text-primary underline">Show all API keys</a>}
+      {!loading && budgetPeriod && stats.budget && (
+        <p className="text-sm text-text-muted">
+          Budget ${nanoUsdToDecimal(stats.budget.amountNanoUsd)} · {fmt(stats.budget.requests)} attempts · {stats.window.timezone}
+        </p>
+      )}
+
       {/* Overview cards */}
       {loading ? spinner : <OverviewCards stats={stats} />}
 
@@ -485,7 +515,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       )}
 
       {/* Token / Cost chart - sync period */}
-      {loading ? spinner : <UsageChart period={period} />}
+      {loading ? spinner : <UsageChart period={period} scope={usageScope} revision={revision} />}
 
       {/* Provider and model breakdown charts */}
       {!loading && (stats.byProvider || stats.byModel) && (
@@ -525,6 +555,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         </div>
         {loading ? spinner : activeTableConfig && (
           <UsageTable
+            key={`${tableView}:${keyId || ""}`}
             title=""
             columns={activeTableConfig.columns}
             groupedData={activeTableConfig.groupedData}
@@ -533,6 +564,8 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
             sortOrder={sortOrder}
             onToggleSort={toggleSort}
             viewMode={viewMode}
+            showBudget={budgetPeriod}
+            selectedGroup={keyId}
             storageKey={activeTableConfig.storageKey}
             renderSummaryCells={activeTableConfig.renderSummaryCells}
             renderDetailCells={activeTableConfig.renderDetailCells}

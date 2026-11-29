@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import Card from "@/shared/components/Card";
@@ -58,7 +59,11 @@ function BudgetRow({ apiKey, linked }) {
       </summary>
       <div className="border-t border-border-subtle bg-bg px-4 pb-4 pt-2 sm:px-6">
         {apiKey.isActive ? (
-          <BudgetDetails keyId={apiKey.id} state={state} refresh={refresh} />
+          <>
+            <Link href={`/dashboard/usage?tab=overview&keyId=${encodeURIComponent(apiKey.id)}`}
+              className="text-sm text-primary underline">View usage for this key</Link>
+            <BudgetDetails keyId={apiKey.id} state={state} refresh={refresh} />
+          </>
         ) : (
           <p className="py-2 text-sm text-text-muted">This API key is inactive.</p>
         )}

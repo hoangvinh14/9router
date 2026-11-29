@@ -74,7 +74,7 @@ export function estimateMissingCodexUsage(usage, rawUsage, inputEstimate, output
     const input = rawUsage?.input_tokens;
     const cached = rawUsage?.input_tokens_details?.cached_tokens;
     const usableCache = validCount(cached) && (!validCount(input) || cached <= input);
-    const total = validCount(input) ? input : Math.max(inputEstimate, usableCache ? cached : 0);
+    const total = validCount(input) ? input : inputEstimate > 0 ? Math.max(inputEstimate, usableCache ? cached : 0) : null;
     if (usableCache && !components.some(item => item.category === 'cached')) {
       components.push(component('cached', cached));
     }

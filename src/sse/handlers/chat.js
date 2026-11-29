@@ -211,6 +211,12 @@ async function routeChat(request, clientRawRequest, candidate) {
 
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
+  // Native Codex input is validated against the accounted target's wire
+  // contract. Generic modality detection must not reroute it before validation.
+  if (candidate && ['/v1/responses', '/v1/responses/compact'].includes(clientRawRequest.endpoint) &&
+      (await getModelInfo(modelStr, candidate.view.reads)).provider === 'codex') {
+    return runSingle(body, modelStr);
+  }
   const expanded = augmentModelsWithCapacityAdapter([modelStr], requiredCapabilities, settings);
   if (candidate && expanded.some(m => m !== modelStr)) return refuseCandidate();
   const soloAugmented = candidate ? expanded : await filterAdapterModels(keyAccess, expanded, [modelStr]);
@@ -441,7 +447,7 @@ async function dispatchSingleModel(body, modelStr, clientRawRequest, request, ap
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
       // Detect source format by endpoint + body
       sourceFormatOverride: candidate && clientRawRequest.endpoint === "/v1/chat/completions"
-        ? "openai" : candidate && clientRawRequest.endpoint === "/v1/responses" ? "openai-responses"
+        ? "openai" : candidate && ["/v1/responses", "/v1/responses/compact"].includes(clientRawRequest.endpoint) ? "openai-responses"
         : request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       refreshStoredCredentials: (provider === 'codex' || provider === 'claude') && refreshedCredentials.refreshToken
         ? async grant => {

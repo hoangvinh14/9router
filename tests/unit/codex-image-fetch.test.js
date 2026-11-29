@@ -10,6 +10,9 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
+const { imageFetch } = vi.hoisted(() => ({ imageFetch: vi.fn() }));
+vi.mock("undici", async original => ({ ...await original(), fetch: imageFetch }));
+
 // Mock DNS so the SSRF guard treats example.com as public.
 // image.js resolves with { all: true } (DNS pinning, c7d07448) and expects an array.
 vi.mock("node:dns/promises", () => ({
@@ -50,19 +53,14 @@ function mockImageFetch(sizeBytes) {
 }
 
 describe("CodexExecutor image handling", () => {
-  let originalFetch;
-
-  beforeEach(() => {
-    originalFetch = global.fetch;
-  });
+  beforeEach(() => { imageFetch.mockReset(); });
 
   afterEach(() => {
-    global.fetch = originalFetch;
     vi.restoreAllMocks();
   });
 
   it("fetches 1MB remote image and inlines it as base64 data URI", async () => {
-    global.fetch = vi.fn(async () => mockImageFetch(IMAGE_1MB_BYTES));
+    imageFetch.mockImplementation(async () => mockImageFetch(IMAGE_1MB_BYTES));
 
     const executor = new CodexExecutor();
     const body = {
@@ -87,11 +85,10 @@ describe("CodexExecutor image handling", () => {
     const base64Payload = imgBlock.image_url.split(",")[1];
     const decodedLen = Buffer.from(base64Payload, "base64").length;
     expect(decodedLen).toBe(IMAGE_1MB_BYTES);
-    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(imageFetch).toHaveBeenCalledTimes(1);
   });
 
   it("passes through existing data URIs without calling fetch", async () => {
-    global.fetch = vi.fn();
 
     const executor = new CodexExecutor();
     const body = {
@@ -107,11 +104,11 @@ describe("CodexExecutor image handling", () => {
 
     const imgBlock = body.input[0].content.find((c) => c.type === "input_image");
     expect(imgBlock.image_url).toBe(DATA_URI);
-    expect(global.fetch).not.toHaveBeenCalled();
+    expect(imageFetch).not.toHaveBeenCalled();
   });
 
   it("falls back to original URL when remote fetch fails", async () => {
-    global.fetch = vi.fn(async () => { throw new Error("network down"); });
+    imageFetch.mockRejectedValue(new Error("network down"));
 
     const executor = new CodexExecutor();
     const body = {
@@ -130,7 +127,7 @@ describe("CodexExecutor image handling", () => {
   });
 
   it("execute() prefetches images before sending to upstream", async () => {
-    global.fetch = vi.fn(async () => mockImageFetch(IMAGE_1MB_BYTES));
+    imageFetch.mockImplementation(async () => mockImageFetch(IMAGE_1MB_BYTES));
 
     let capturedBodyString = null;
     vi.spyOn(proxyFetchModule, "proxyAwareFetch").mockImplementation(async (url, init) => {

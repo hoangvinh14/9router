@@ -1,7 +1,7 @@
-import { BUDGET_REFERENCE_SCOPE, codexStandardReferenceKey, MAX_NANO_USD } from '../pricing/constants.js';
+import { BUDGET_REFERENCE_SCOPE, codexFastReferenceKey, codexStandardReferenceKey, MAX_NANO_USD } from '../pricing/constants.js';
 import { canonical, conflict, snapshotPayload, text, timestamp, unavailable } from './attempt-payload.js';
 import { budgetInstant, budgetWindows } from './budget-windows.js';
-import { codexModelFromReference, nanoUsd, validateCodexStandardReference, validatePriceSnapshot } from './exact-money.js';
+import { codexFastPriceSnapshot, codexModelFromReference, nanoUsd, validateCodexStandardReference, validatePriceSnapshot } from './exact-money.js';
 import { terminalCost, EXCLUSIVE_USAGE } from './terminal-cost.js';
 import { assertAccountingHealthy, faultAccounting, finalAccountingDispatch } from './process-state.js';
 import { createNodeOuterTransaction, quarantineNodeAccountingConnection } from './node-outer-transaction.js';
@@ -24,6 +24,12 @@ const DEFINITIONS = Object.freeze({
   orphanTerminal: { method: 'get', sql: 'SELECT t.attempt_id FROM accounting_terminals_v1 t LEFT JOIN accounting_attempts_v1 a ON a.id = t.attempt_id WHERE a.id IS NULL LIMIT 1' },
   page: { method: 'all', sql: 'SELECT a.id, a.key_id, a.started_at, a.week_start, a.month_start, t.amount, t.evidence FROM accounting_attempts_v1 a LEFT JOIN accounting_terminals_v1 t ON t.attempt_id = a.id WHERE a.key_id = ? AND a.id > ? ORDER BY a.id LIMIT 3' },
 });
+// Match the bounded SQLite reads used by the Budget totals and audit.
+const USAGE_PAGE_SIZE = 3;
+const USAGE_PAGE = { method: 'all', sql: `SELECT a.id, a.key_id, a.started_at, a.week_start, a.month_start, t.amount, t.evidence
+  FROM accounting_attempts_v1 a LEFT JOIN accounting_terminals_v1 t ON t.attempt_id = a.id
+  WHERE a.id > ? AND a.started_at >= ? AND a.started_at < ? AND (? IS NULL OR a.key_id = ?)
+  ORDER BY a.id LIMIT ${USAGE_PAGE_SIZE}` };
 const RECOVERY_READS = Object.freeze({
   recovery: { method: 'get', sql: "SELECT value FROM kv WHERE scope = 'budgetUsageRecovery' AND key = ?" },
 });
@@ -49,6 +55,16 @@ function readCodexPrice(scope, revision) {
     const price = validateCodexStandardReference(JSON.parse(row.value));
     return price.revision === revision ? price : null;
   }
+  catch { return null; }
+}
+
+function readCodexAttemptPrice(scope, model, revision) {
+  const standard = readCodexPrice(scope, codexStandardReferenceKey(model));
+  if (!standard || revision !== codexFastReferenceKey(model)) return standard;
+  if (!codexModelFromReference(standard.revision)) return null; // The zero-cost reserve is Standard only.
+  const row = scope.referencePrice([BUDGET_REFERENCE_SCOPE, revision]);
+  if (!row) return null;
+  try { return codexFastPriceSnapshot(standard, JSON.parse(row.value)); }
   catch { return null; }
 }
 
@@ -176,7 +192,9 @@ export function createLedgerReadValidator(corrupt) {
             ...(value.estimated !== undefined ? { estimated: value.estimated } : {}) }, original.price)) !== row.evidence) throw unavailable();
       return {
         ...value,
-        supportsRecovery: original.provider === 'codex' && codexModelFromReference(original.price.revision) === original.model &&
+        supportsRecovery: original.provider === 'codex' &&
+          (codexModelFromReference(original.price.revision) === original.model ||
+            codexFastReferenceKey(original.model) === original.price.revision) &&
           value.provenance === 'unknown/defaulted',
       };
     } catch { corrupt(); }
@@ -235,6 +253,11 @@ export function createNodeAttemptLedger(adapter, { requireRoute = false, require
       return record;
     } catch { corrupt(); }
   }
+  function adjustedAmount(scope, row, evidence) {
+    const recovery = evidence.supportsRecovery ? readRecovery(scope, row.key_id, row.id) : null;
+    return BigInt(row.amount) + BigInt(recovery?.adjustmentNanoUsd ?? '0');
+  }
+
   const totals = (scope, keyId, windows, observation) => {
     let after = ''; let weekly = 0n; let monthly = 0n; let unknown = 0; let estimated = 0;
     // Bounded pages keep fixed-scope snapshots below payload limits. No REAL SUM
@@ -249,9 +272,8 @@ export function createNodeAttemptLedger(adapter, { requireRoute = false, require
           if (observation && (row.week_start === windows.weekly.startAt || row.month_start === windows.monthly.startAt)) observation.unrecorded++;
           continue;
         }
-        const recovery = value.supportsRecovery ? readRecovery(scope, keyId, row.id) : null;
         if (row.amount === null) continue;
-        const amount = BigInt(row.amount) + BigInt(recovery?.adjustmentNanoUsd ?? '0');
+        const amount = adjustedAmount(scope, row, value);
         if (row.week_start === windows.weekly.startAt) weekly += amount;
         if (row.month_start === windows.monthly.startAt) monthly += amount;
         if (row.week_start === windows.weekly.startAt || row.month_start === windows.monthly.startAt) {
@@ -394,7 +416,7 @@ export function createNodeAttemptLedger(adapter, { requireRoute = false, require
     async bindCodexAccount(routeProof, connectionId, accessToken, accountId, priceBasis, expectedProxy = null, { probe = false } = {}) {
       const route = ownRoutes.get(routeProof);
       if (!requireAccount || route?.provider !== 'codex' || !priceBasis ||
-          priceBasis !== codexStandardReferenceKey(route.model)) throw unavailable();
+          ![codexStandardReferenceKey(route.model), codexFastReferenceKey(route.model)].includes(priceBasis)) throw unavailable();
       identifier(connectionId);
       if (typeof accountId !== 'string' || !accountId) throw unavailable();
       const { credentialDigest, readCodexAccount } = await import('./node-anthropic-account.js');
@@ -405,14 +427,14 @@ export function createNodeAttemptLedger(adapter, { requireRoute = false, require
       };
       const { value: price } = checkRouteTransaction(scope => {
         if (!route.matches(scope, route.keyId, route.stamp)) throw unavailable();
-        return matches(scope) ? readCodexPrice(scope, priceBasis) : null;
+        return matches(scope) ? readCodexAttemptPrice(scope, route.model, priceBasis) : null;
       });
       if (probe) return Boolean(price);
       if (!price) throw unavailable();
       const encodedPrice = canonical(price);
       const proof = Object.freeze(Object.create(null));
       ownAccounts.set(proof, { routeProof, encodedPrice,
-        matches: scope => matches(scope) && canonical(readCodexPrice(scope, priceBasis)) === encodedPrice });
+        matches: scope => matches(scope) && canonical(readCodexAttemptPrice(scope, route.model, priceBasis)) === encodedPrice });
       return Object.freeze({ proof, price: Object.freeze({ ...price, rates: Object.freeze(price.rates) }) });
     },
     async bindClaudeAccount(routeProof, connectionId, accessToken, expectedProxy = null, { probe = false } = {}) {
@@ -536,6 +558,43 @@ export function createNodeAttemptLedger(adapter, { requireRoute = false, require
         if (limitReached) throw Object.assign(unavailable('API key budget exhausted'), { code: 'budget_limit_reached' });
         throw error;
       }
+    },
+    readOverviewUsage({ keyId = null, startAt, endAt }) {
+      if (keyId !== null) identifier(keyId);
+      timestamp(startAt);
+      timestamp(endAt);
+      const read = createNodeOuterTransaction(adapter, {
+        ...LEDGER_AUDIT_DEFINITIONS, ...KEY_POLICY_AUDIT_DEFINITIONS, ...RECOVERY_READS, usagePage: USAGE_PAGE,
+      });
+      // Copy each page through the bounded SQL scope and publish the full
+      // projection only after the transaction completes.
+      const attempts = [];
+      read(scope => {
+        checkedSchema(scope);
+        if (scope.emptyAttempt() || scope.orphanTerminal()) corrupt();
+        let after = '';
+        for (let page = 0; page < 33334; page++) {
+          const rows = scope.usagePage([after, startAt, endAt, keyId, keyId]);
+          for (const row of rows) {
+            if (row.id <= after) corrupt();
+            after = row.id;
+            const evidence = validateStoredRow(scope, row, validateAttemptGeneration);
+            if (row.amount === null) continue;
+            const original = parseOriginal(scope.original([row.id])?.original);
+            attempts.push({
+              attemptId: row.id, keyId: row.key_id, timestamp: row.started_at,
+              model: original.model, provider: original.provider,
+              tier: original.provider === 'codex' && codexFastReferenceKey(original.model) === original.price.revision ? 'fast' : 'standard',
+              amountNanoUsd: String(adjustedAmount(scope, row, evidence)),
+              known: evidence.known ?? [], unknown: evidence.unknown ?? [], estimated: evidence.estimated ?? [],
+              legacy: Boolean(original.legacy),
+            });
+          }
+          if (rows.length < USAGE_PAGE_SIZE) return;
+        }
+        throw unavailable();
+      });
+      return attempts;
     },
     inspectBudget(keyId, clock, priceBasis) {
       identifier(keyId);

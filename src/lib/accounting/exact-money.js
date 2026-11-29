@@ -1,5 +1,5 @@
-import { decimalToNanoUsd } from "../pricing/decimalMoney.js";
-import { ALL_RATE_FIELDS, codexStandardReferenceKey, EXTENDED_RATE_FIELDS, MAX_NANO_USD, RATE_UNITS } from "../pricing/constants.js";
+import { decimalToNanoUsd, nanoUsdToDecimal } from "../pricing/decimalMoney.js";
+import { ALL_RATE_FIELDS, codexFastReferenceKey, codexStandardReferenceKey, EXTENDED_RATE_FIELDS, MAX_NANO_USD, RATE_UNITS } from "../pricing/constants.js";
 import { snapshotPayload } from "./attempt-payload.js";
 
 const TOKEN_UNIT = 1_000_000n;
@@ -79,6 +79,51 @@ export function parseCodexStandardReferences(html, syncedAt) {
   }
   if (!Object.keys(prices).length) throw new Error('Missing Codex USD tariffs');
   return prices;
+}
+
+export const CODEX_SPEED_PRICING_URL = 'https://learn.chatgpt.com/docs/pricing.md';
+
+export function parseCodexFastReferences(markdown, syncedAt) {
+  const section = /^## Speed multipliers\s*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(markdown)?.[1];
+  const fast = section && /^Fast[ \t]*\r?\n([\s\S]*?)(?=^Ultrafast[ \t]*\r?$)/m.exec(section)?.[1];
+  const rows = fast?.split(/\r?\n/).filter(line => line.startsWith('|')).map(line =>
+    line.trim().slice(1, -1).split('|').map(cell => cell.trim()));
+  if (!rows || rows[0]?.join(',') !== 'Model,Included usage,Credits / PAYG' ||
+      rows[1]?.length !== 3 || !rows[1].every(cell => /^-+$/.test(cell)) ||
+      rows.length < 3) throw new Error('Missing Codex Fast price multipliers');
+  const references = {};
+  for (const [labels, , payg, ...extra] of rows.slice(2)) {
+    const multiplier = /^(\d+(?:\.\d+)?)x$/.exec(payg)?.[1];
+    if (extra.length || !multiplier) throw new Error('Invalid Codex Fast multiplier');
+    for (const label of labels.split(/<br\s*\/?>/i)) {
+      if (!/^GPT-[A-Za-z0-9. -]+$/.test(label.trim())) throw new Error('Invalid Codex Fast model');
+      const revision = codexFastReferenceKey(label.trim().toLowerCase().replaceAll(' ', '-'));
+      if (!revision || Object.hasOwn(references, revision)) throw new Error('Invalid Codex Fast model');
+      const reference = { revision, multiplier, syncedAt, source: CODEX_SPEED_PRICING_URL };
+      validateCodexFastMultiplier(reference, revision);
+      references[revision] = reference;
+    }
+  }
+  return references;
+}
+
+function validateCodexFastMultiplier(reference, revision) {
+  if (reference?.revision !== revision || reference.source !== CODEX_SPEED_PRICING_URL ||
+      !Number.isSafeInteger(reference.syncedAt) || reference.syncedAt <= 0) throw new Error('Invalid Codex Fast reference');
+  const scaled = BigInt(decimalToNanoUsd(reference.multiplier));
+  if (scaled <= 1_000_000_000n) throw new Error('Invalid Codex Fast multiplier');
+  return scaled;
+}
+
+export function codexFastPriceSnapshot(standard, reference) {
+  const revision = codexFastReferenceKey(codexModelFromReference(standard.revision));
+  const multiplier = validateCodexFastMultiplier(reference, revision);
+  const rates = Object.fromEntries(Object.entries(standard.rates).map(([category, price]) => {
+    const scaled = BigInt(decimalToNanoUsd(price)) * multiplier;
+    if (scaled % 1_000_000_000n !== 0n) throw new Error('Inexact Codex Fast rate');
+    return [category, nanoUsdToDecimal((scaled / 1_000_000_000n).toString())];
+  }));
+  return validatePriceSnapshot({ ...standard, revision, rates, fastMultiplier: reference });
 }
 
 // Provider adapters own observed category/provenance mapping. This core never estimates.

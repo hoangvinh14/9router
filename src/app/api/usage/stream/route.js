@@ -1,8 +1,14 @@
 import { getUsageStats, statsEmitter, getActiveRequests } from "@/lib/usageDb";
 
+import { usageQuery } from "@/lib/db/repos/overviewUsage.js";
+
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request) {
+  const query = usageQuery(request, "all");
+  if (!query) return Response.json({ error: "Invalid usage scope or period" }, { status: 400 });
+  if (query.scope) return streamOverview();
+
   const encoder = new TextEncoder();
   const state = { closed: false, keepalive: null, send: null, sendPending: null, cachedStats: null };
 
@@ -76,4 +82,37 @@ export async function GET() {
       Connection: "keep-alive",
     },
   });
+}
+
+
+function streamOverview() {
+  const encoder = new TextEncoder();
+  let keepalive;
+  let cleanup;
+  const stream = new ReadableStream({
+    start(controller) {
+      const send = message => controller.enqueue(encoder.encode(message));
+      const refresh = () => send("event: refresh\ndata: {}\n\n");
+      const pending = async () => {
+        try {
+          const active = await getActiveRequests();
+          if (cleanup) send(`data: ${JSON.stringify(active)}\n\n`);
+        } catch { /* The client can reconnect after a cancelled or failed read. */ }
+      };
+      cleanup = () => {
+        statsEmitter.off("update", refresh);
+        statsEmitter.off("budget", refresh);
+        statsEmitter.off("pending", pending);
+        clearInterval(keepalive);
+        cleanup = null;
+      };
+      statsEmitter.on("update", refresh);
+      statsEmitter.on("budget", refresh);
+      statsEmitter.on("pending", pending);
+      send(": connected\n\n");
+      keepalive = setInterval(refresh, 25000);
+    },
+    cancel() { cleanup?.(); },
+  });
+  return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } });
 }

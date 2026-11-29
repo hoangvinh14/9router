@@ -11,8 +11,9 @@ const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const files = [
   'tests/fixtures/budget/claude-conversion-restart.mjs', 'tests/fixtures/budget/claude-conversion-cases.mjs', 'src/lib/accounting/claude-converted-request.js', 'src/lib/accounting/claude-tool-continuity.js', 'open-sse/utils/claude-budget-output.js',
   'src/lib/accounting/profile-registry.js', 'src/lib/accounting/budget-chat-route.js', 'src/lib/accounting/router-dispatch-context.js',
-  'src/app/api/v1/messages/route.js', 'src/app/api/v1/responses/route.js', 'src/app/api/v1/chat/completions/route.js',
-  'src/lib/db/helpers/kvStore.js', 'src/lib/pricing/openai-standard-reference.js', 'src/lib/accounting/openai-dispatch-context.js',
+  'src/app/api/v1/messages/route.js', 'src/app/api/v1/responses/route.js', 'src/app/api/v1/responses/compact/route.js',
+  'open-sse/translator/concerns/image.js', 'open-sse/config/mediaConfig.js', 'src/app/api/v1/chat/completions/route.js',
+  'src/lib/db/helpers/kvStore.js', 'src/lib/modelCatalog/budget-reference-sync.js', 'src/lib/pricing/openai-standard-reference.js', 'src/lib/accounting/openai-dispatch-context.js',
   'open-sse/providers/registry/openai.js', 'open-sse/utils/accounted-openai-chat-stream.js',
   'open-sse/translator/response/openai-to-claude.js', 'open-sse/utils/usageTracking.js', 'open-sse/translator/request/openai-responses.js', 'open-sse/translator/response/openai-responses.js',
   'open-sse/translator/concerns/chunk.js', 'open-sse/translator/concerns/usage.js',

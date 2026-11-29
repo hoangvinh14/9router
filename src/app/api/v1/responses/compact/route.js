@@ -1,6 +1,6 @@
-import { handleChat } from "@/sse/handlers/chat.js";
+import { handleChat, handleAccountedChatCandidate } from "@/sse/handlers/chat.js";
 import { initTranslators } from "open-sse/translator/index.js";
-import { refuseUnadmittedAccountingRequest } from "@/lib/accounting/request-boundary.js";
+import { routeBudgetChat } from "@/lib/accounting/budget-chat-route.js";
 
 let initialized = false;
 
@@ -26,14 +26,21 @@ export async function OPTIONS() {
  * Reuses the same handleChat pipeline, signals compact via body._compact
  */
 export async function POST(request) {
-  const accountingRefusal = await refuseUnadmittedAccountingRequest(request);
-  if (accountingRefusal) return accountingRefusal;
-  await ensureInitialized();
-  const body = await request.json();
+  return routeBudgetChat(request, { initialize: ensureInitialized, handleChat: handleOrdinaryCompact, handleAccountedChatCandidate });
+}
+
+async function handleOrdinaryCompact(request) {
+  let body;
+  try { body = await request.json(); }
+  catch { return Response.json({ error: { message: "Invalid JSON body" } }, { status: 400 }); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: { message: "Invalid compact request" } }, { status: 400 });
+  }
   body._compact = true;
   const newRequest = new Request(request.url, {
     method: "POST",
     headers: request.headers,
+    signal: request.signal,
     body: JSON.stringify(body)
   });
   return await handleChat(newRequest);

@@ -1,4 +1,5 @@
 import { EventEmitter } from "events";
+import { addBudgetUsage, budgetUsageValues, labelOverviewKeys, readOverviewUsage } from "./overviewUsage.js";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
@@ -38,7 +39,7 @@ const statsEmitTimers = global._statsEmitTimers;
 export const statsEmitter = global._statsEmitter;
 
 function scheduleStatsEvent(event, delayMs = 150) {
-  const key = event === "update" ? "update" : "pending";
+  const key = event;
   if (statsEmitTimers[key]) return;
   statsEmitTimers[key] = setTimeout(() => {
     statsEmitTimers[key] = null;
@@ -151,7 +152,7 @@ async function calculateCost(provider, model, tokens) {
   }
 }
 
-export function trackPendingRequest(model, provider, connectionId, started, error = false) {
+export function trackPendingRequest(model, provider, connectionId, started, error = false, budgetSettled = false) {
   const modelKey = provider ? `${model} (${provider})` : model;
   const timerKey = `${connectionId}|${modelKey}`;
 
@@ -190,6 +191,8 @@ export function trackPendingRequest(model, provider, connectionId, started, erro
     lastErrorProvider.provider = provider.toLowerCase();
     lastErrorProvider.ts = Date.now();
   }
+
+  if (budgetSettled) scheduleStatsEvent("budget");
 
   // [PENDING] console line removed; lifecycle is visible via "▶" and "📊 done" lines
   scheduleStatsEvent("pending");
@@ -345,7 +348,7 @@ function loadDaysInRange(adapter, maxDays) {
   return adapter.all(`SELECT dateKey, data FROM usageDaily WHERE dateKey >= ? ORDER BY dateKey ASC`, [cutoffKey]);
 }
 
-export async function getUsageStats(period = "all") {
+export async function getUsageStats(period = "all", scope = null) {
   const db = await getAdapter();
 
   const [{ getProviderConnections }, { getApiKeys }, { getProviderNodes }] = await Promise.all([
@@ -371,6 +374,8 @@ export async function getUsageStats(period = "all") {
   for (const k of allApiKeys) {
     if (k.key) apiKeyMap[k.key.trim()] = { name: k.name, id: k.id, createdAt: k.createdAt };
   }
+
+  const overview = scope && await readOverviewUsage(db, period, scope, allApiKeys);
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
   const recentRows = db.all(`SELECT timestamp, provider, model, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100`);
@@ -447,7 +452,7 @@ export async function getUsageStats(period = "all") {
     }
   }
 
-  const useDailySummary = period !== "24h" && period !== "today";
+  const useDailySummary = !overview && period !== "24h" && period !== "today";
 
   if (useDailySummary) {
     const periodDays = { "7d": 7, "30d": 30, "60d": 60 };
@@ -584,7 +589,7 @@ export async function getUsageStats(period = "all") {
     } else {
       cutoff = new Date(Date.now() - PERIOD_MS["24h"]).toISOString();
     }
-    const filtered = db.all(
+    const filtered = overview?.history ?? db.all(
       `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, tokens FROM usageHistory WHERE timestamp >= ?`,
       [cutoff]
     );
@@ -634,7 +639,19 @@ export async function getUsageStats(period = "all") {
         if (new Date(r.timestamp) > new Date(stats.byAccount[accountKey].lastUsed)) stats.byAccount[accountKey].lastUsed = r.timestamp;
       }
 
-      if (r.apiKey && typeof r.apiKey === "string") {
+      if (overview) {
+        const keyInfo = overview.keyById.get(r.keyId);
+        const keyName = keyInfo?.name || maskApiKey(r.apiKey) || "Local (No API Key)";
+        const bucket = JSON.stringify([r.bucketId, r.model, r.provider]);
+        if (!stats.byApiKey[bucket]) stats.byApiKey[bucket] = {
+          requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0,
+          keyId: r.keyId, apiKeyKey: r.bucketId, keyName, rawModel: r.model, provider: providerDisplayName, lastUsed: r.timestamp,
+        };
+        const entry = stats.byApiKey[bucket];
+        entry.requests++; entry.promptTokens += promptTokens; entry.completionTokens += completionTokens;
+        entry.cachedTokens += cachedTokens; entry.cost += entryCost;
+        if (r.timestamp > entry.lastUsed) entry.lastUsed = r.timestamp;
+      } else if (r.apiKey && typeof r.apiKey === "string") {
         const apiKeyVal = r.apiKey.trim();
         const keyInfo = apiKeyMap[apiKeyVal];
         const apiKeyMasked = maskApiKey(apiKeyVal);
@@ -668,13 +685,79 @@ export async function getUsageStats(period = "all") {
     }
   }
 
+  if (overview) {
+    stats.budgetStatus = overview.budgetStatus;
+    stats.window = overview.window;
+    stats.budget = { amountNanoUsd: "0", requests: 0, promptTokens: 0, cachedTokens: 0,
+      completionTokens: 0, unknownAttempts: 0, estimatedAttempts: 0, legacyAttempts: 0 };
+    const empty = () => ({ requests: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cost: 0 });
+    const add = (group, values, timestamp) => {
+      for (const field of Object.keys(values)) group[field] += values[field];
+      if (!group.lastUsed || timestamp > group.lastUsed) group.lastUsed = timestamp;
+    };
+    for (const attempt of overview.attempts) {
+      const { provider, model, keyId, timestamp } = attempt;
+      const providerName = providerNodeNameMap[provider] || provider;
+      const values = budgetUsageValues(attempt);
+      const modelBucket = `${model} (${provider})`;
+      const keyBucket = JSON.stringify([keyId, model, provider]);
+      const key = stats.byApiKey[keyBucket] ??= { ...empty(), keyId, apiKeyKey: keyId,
+        keyName: overview.keyById.get(keyId)?.name || "Unknown Key", rawModel: model, provider: providerName };
+      const modelStats = stats.byModel[modelBucket] ??= { ...empty(), rawModel: model, provider: providerName };
+      add(key, values, timestamp);
+      add(modelStats, values, timestamp);
+      add(stats.byProvider[provider] ??= empty(), values, timestamp);
+      addBudgetUsage(key, attempt, values);
+      addBudgetUsage(stats, attempt, values);
+      stats.totalPromptTokens += values.promptTokens;
+      stats.totalCachedTokens += values.cachedTokens;
+      stats.totalCompletionTokens += values.completionTokens;
+      stats.totalCost += values.cost;
+    }
+    if (overview.budgetStatus !== "available") delete stats.budget;
+    labelOverviewKeys(Object.values(stats.byApiKey));
+  }
   stats.totalRequests = Object.values(stats.byProvider).reduce((sum, p) => sum + (p.requests || 0), 0);
   return stats;
 }
 
-export async function getChartData(period = "7d") {
+export async function getChartData(period = "7d", scope = null) {
   const db = await getAdapter();
   const now = Date.now();
+  if (scope) {
+    const { getApiKeys } = await import("./apiKeysRepo.js");
+    const { window, attempts, history, budgetStatus } = await readOverviewUsage(db, period, scope, await getApiKeys());
+    const hours = period === "today" || period === "24h";
+    const offset = window.timezone ? 7 * 3600000 : 0;
+    const step = hours ? 3600000 : 86400000;
+    const start = Date.parse(window.startAt);
+    const end = Date.parse(window.endAt);
+    const rows = [
+      ...history.map(row => ({ timestamp: row.timestamp, tokens: (row.promptTokens || 0) + (row.completionTokens || 0), cost: row.cost || 0 })),
+      ...attempts.map(attempt => {
+        const values = budgetUsageValues(attempt);
+        return { timestamp: attempt.timestamp, tokens: values.promptTokens + values.completionTokens, cost: values.cost };
+      }),
+    ];
+    const first = period === "all" && rows.length
+      ? rows.reduce((oldest, row) => Math.min(oldest, Math.floor(Date.parse(row.timestamp) / step) * step), now)
+      : start;
+    const count = period === "all" && !rows.length ? 0 : hours ? 24 : Math.ceil((end - first) / step);
+    const points = Array.from({ length: count }, (_, index) => {
+      const date = new Date(first + index * step + offset);
+      const label = hours ? date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false })
+        : date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(offset ? { timeZone: "UTC" } : {}) });
+      return { label, tokens: 0, cost: 0, requests: 0 };
+    });
+    for (const row of rows) {
+      const point = points[Math.min(points.length - 1, Math.floor((Date.parse(row.timestamp) - first) / step))];
+      if (!point) continue;
+      point.tokens += row.tokens;
+      point.cost += row.cost;
+      point.requests++;
+    }
+    return { points, budgetStatus };
+  }
 
   if (period === "today") {
     const bucketCount = 24;

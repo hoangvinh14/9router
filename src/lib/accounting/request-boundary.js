@@ -13,7 +13,7 @@ function readAccountingQuery(read) {
 }
 
 export function isCodexBudgetEndpoint(pathname) {
-  return pathname === '/v1/responses' || pathname === '/v1/chat/completions';
+  return ['/v1/responses', '/v1/responses/compact', '/v1/chat/completions'].includes(pathname);
 }
 
 // Keep the public guard/key-access precedence, including an empty Bearer value.

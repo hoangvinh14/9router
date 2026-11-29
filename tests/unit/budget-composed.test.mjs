@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { POST as postMessages } from '../../src/app/api/v1/messages/route.js';
+import { POST as postCompact } from '../../src/app/api/v1/responses/compact/route.js';
 import { POST as postResponses } from '../../src/app/api/v1/responses/route.js';
 import { handleAccountedChatCandidate } from '../../src/sse/handlers/chat.js';
 import { createNodeSqliteAdapter } from '../../src/lib/db/adapters/nodeSqliteAdapter.js';
@@ -19,6 +20,7 @@ import { TABLES, buildCreateTableSql } from '../../src/lib/db/schema.js';
 import { bindAccountingIdentity } from '../../src/lib/accounting/installed-service.js';
 import { createNodeAttemptLedger, initializeNodeAttemptLedger } from '../../src/lib/accounting/node-attempt-ledger.js';
 import { createNodeKeyPolicy, initializeNodeKeyPolicy } from '../../src/lib/accounting/node-key-policy.js';
+import { responsesTokenUsage } from '../../src/lib/accounting/responses-usage.js';
 import { createAnthropicDispatchContext } from '../../src/lib/accounting/anthropic-dispatch-context.js';
 import { handleChatCore } from '../../open-sse/handlers/chatCore.js';
 import { CodexExecutor } from '../../open-sse/executors/codex.js';
@@ -267,7 +269,7 @@ async function fixture(run, { weekly = null, monthly = null, reply, interrupted 
     };
     if (tls) closeLoopback = await startLoopback(state, reply, interrupted, partialResponse, profile?.provider === 'openai'
       ? { pathname: profile.endpoint || '/v1/chat/completions', headerNames: ['authorization', 'content-type'] } : profile?.provider === 'codex'
-      ? { pathname: '/backend-api/codex/responses', headerNames: ['authorization', 'chatgpt-account-id', 'content-type'] }
+      ? { pathname: '/backend-api/codex/responses', headerNames: ['authorization', 'chatgpt-account-id', 'content-type', 'x-openai-internal-codex-responses-lite'] }
       : profile?.provider === 'claude' ? { pathname: '/v1/messages?beta=true', headerNames: ['authorization'] } : undefined);
     globalThis.routeFixture = state;
     globalThis.__budgetCore = { helpers: 0, peeks: 0, refresh: 0 };
@@ -827,9 +829,10 @@ if (!stage) test('a new owner of reopened SQLite blocks at the persisted limit b
 
 const codexFixtureLimit = '374000';
 const priceBasis = 'openai:codex/gpt-6.2-sol:standard:v1';
+const fastPriceBasis = 'openai:codex-fast/gpt-6.2-sol:v1';
 const referenceScope = 'budgetReferencePricing';
 
-function codexFixture(run, { additionalPrices = {}, secondAccount = false, ...options } = {}) {
+function codexFixture(run, { additionalPrices = {}, fastPricing = false, secondAccount = false, capacityAdapter, ...options } = {}) {
   const model = 'gpt-6.2-sol';
   const profile = { provider: 'codex', auth: 'oauth', producerAdmitted: true, connectionId: 'fixture-codex',
     accountId: 'fixture-account', model, priceBasis };
@@ -840,10 +843,18 @@ function codexFixture(run, { additionalPrices = {}, secondAccount = false, ...op
     body: JSON.stringify({ model: `codex/${model}`, input: 'fixture prompt', stream: true, ...overrides }),
   });
   function prepareDb(db) {
+    if (capacityAdapter) {
+      db.run('INSERT OR REPLACE INTO settings (id, data) VALUES (1, ?)', [JSON.stringify({ capacityAdapter })]);
+    }
     db.run('INSERT INTO kv VALUES (?,?,?)', [referenceScope, priceBasis, JSON.stringify({
       currency: 'USD', unit: 'USD/1M tokens', revision: priceBasis, syncedAt: 1,
       rates: { input: '2', cached: '0.1', output: '10' },
     })]);
+    if (fastPricing) {
+      db.run('INSERT INTO kv VALUES (?,?,?)', [referenceScope, fastPriceBasis, JSON.stringify({
+        revision: fastPriceBasis, multiplier: '2', syncedAt: 2, source: 'https://learn.chatgpt.com/docs/pricing.md',
+      })]);
+    }
     db.run("INSERT INTO kv VALUES ('pricing','openai',?)", [JSON.stringify({
       [model]: { input: 9, cached: 9, cache_creation: 9, output: 9 },
     })]);
@@ -977,47 +988,272 @@ if (!stage) test('budgeted Claude Code Messages compresses tool output with defa
 });
 
 for (const optOut of [false, true]) {
-  if (!stage) test(`budgeted Codex Responses uses default RTK unless the request opts out (optOut=${optOut})`, () =>
+  if (!stage) test(`budgeted Codex CLI Responses Lite uses default RTK unless the request opts out (optOut=${optOut})`, () =>
     codexFixture(async ({ request, rows, state, totals }) => {
       state.db.run("UPDATE settings SET data = '{}' WHERE id = 1");
-      const prompt = { role: 'user', content: [{ type: 'input_text', text: 'Check git status' }] };
-      const call = { type: 'function_call', call_id: 'call_status', name: 'shell', arguments: '{"cmd":"git status"}' };
+      const prefix = { type: 'additional_tools', id: 'tools_fixture', role: 'developer', tools: [
+        { type: 'namespace', name: 'terminal', tools: [
+          { type: 'function', name: 'shell', parameters: { type: 'object' } },
+          { type: 'custom', name: 'patch', format: { type: 'text' } },
+        ] },
+      ] };
+      const client_metadata = { thread_id: 'fixture-thread', 'x-codex-turn-metadata': '{}' };
+      const prompt = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check git status' }] };
+      const agentMessage = {
+        type: 'agent_message', id: 'agent_message_fixture', author: 'fixture/worker', recipient: 'fixture/main',
+        content: [{ type: 'input_text', text: 'Subagent result' }],
+      };
+      const call = { type: 'function_call', call_id: 'call_status', name: 'shell', namespace: 'terminal', arguments: '{"cmd":"git status"}' };
       const result = { type: 'function_call_output', call_id: call.call_id, output: gitStatusOutput };
-      const send = () => {
-        const fixtureRequest = request({ input: [prompt, call, result] });
+      const send = (overrides = {}) => {
+        const fixtureRequest = request({
+          input: [prefix, prompt, agentMessage, call, result], client_metadata,
+          store: false, reasoning: { effort: 'high' }, include: ['reasoning.encrypted_content'],
+          parallel_tool_calls: false, tool_choice: 'auto', text: { verbosity: 'low' }, ...overrides,
+        });
         if (optOut) fixtureRequest.headers.set('x-9router-token-saver', 'off');
         return postResponses(new Request('https://fixture.invalid/v1/responses?version=2024', fixtureRequest));
       };
 
-      const response = await send();
+      if (!optOut) {
+        const hosted = { ...prefix, tools: [{ ...prefix.tools[0], tools: [{ type: 'web_search' }] }] };
+        assert.equal((await send({ input: [hosted, prompt] })).status, 400);
+        assert.equal((await send({ service_tier: 'ultrafast' })).status, 503);
+        const malformed = { ...agentMessage, content: [{ type: 'input_image', image_url: 'https://fixture.invalid/image' }] };
+        assert.equal((await send({ input: [prefix, prompt, malformed] })).status, 400);
+        assert.equal(state.wire.length, 0);
+        assert.deepEqual(rows(), { attempts: [], terminals: [] });
+      }
+
+      if (!optOut) {
+        const standard = await send();
+        assert.equal(standard.status, 200, standard.status === 200 ? undefined : await standard.text());
+        assert.match(await standard.text(), /response.completed/);
+      }
+      const response = await send(optOut ? {} : { service_tier: 'priority' });
       assert.equal(response.status, 200, response.status === 200 ? undefined : await response.text());
       assert.match(await response.text(), /response.completed/);
-      assert.equal(state.wire.length, 1);
-      const upstreamInput = state.wire[0].body.input;
-      assert.deepEqual(upstreamInput.slice(0, 2), [prompt, call]);
-      assert.equal(upstreamInput.length, 3);
-      assert.deepEqual(upstreamInput[2], { ...result, output: optOut ? gitStatusOutput : compressedGitStatusOutput });
-      assert.deepEqual(rows().attempts.map(({ keyId }) => keyId), ['fixture-key']);
-      assert.deepEqual(rows().terminals.map(({ amount }) => amount), [codexFixtureLimit]);
-      assert.equal(totals().monthly, codexFixtureLimit);
+      assert.equal(state.wire.length, optOut ? 1 : 2);
+      assert.deepEqual(state.wire.map(({ body }) => body.service_tier), optOut ? [undefined] : [undefined, 'priority']);
+      const { headers, body } = state.wire.at(-1);
+      assert.equal(headers['x-openai-internal-codex-responses-lite'], 'true');
+      assert.equal(body.tools, null);
+      assert.deepEqual(body.client_metadata, client_metadata);
+      assert.deepEqual(body.input, [
+        prefix, prompt, agentMessage, call, { ...result, output: optOut ? gitStatusOutput : compressedGitStatusOutput },
+      ]);
+      const amounts = optOut ? [codexFixtureLimit] : [codexFixtureLimit, '748000'];
+      const revisions = optOut ? [priceBasis] : [priceBasis, fastPriceBasis];
+      assert.deepEqual(rows().attempts.map(({ keyId, price }) => [keyId, price.revision]),
+        revisions.map(revision => ['fixture-key', revision]));
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), amounts);
+      if (!optOut) assert.deepEqual(rows().attempts.at(-1).price.rates, { input: '4', cached: '0.2', output: '20' });
+      assert.equal(totals().monthly, optOut ? codexFixtureLimit : '1122000');
       assert.equal((await send()).status, 503);
-      assert.equal(state.wire.length, 1);
-    }));
+      assert.equal(state.wire.length, optOut ? 1 : 2);
+    }, optOut ? {} : { fastPricing: true, monthly: '1122000' }));
 }
+
+if (!stage) test('Codex compact JSON and native trigger are metered before resume, and exhaustion sends no POST', () => {
+  let compaction = true;
+  const checkpoint = { id: 'cmp_fixture', type: 'compaction', encrypted_content: 'opaque-fixture' };
+  const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 25 };
+  const completed = sseFrame({ type: 'response.completed', response: { id: 'resp_fixture', status: 'completed', usage } });
+  return codexFixture(async ({ request, rows, state }) => {
+    const compact = await postCompact(new Request('https://fixture.invalid/v1/responses/compact',
+      request({ stream: undefined, service_tier: 'fast' })));
+    assert.equal(compact.status, 200);
+    assert.deepEqual(await compact.json(), { id: 'resp_fixture', object: 'response.compaction', output: [checkpoint], usage });
+    const prompt = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Resume fixture' }] };
+    const triggered = await postResponses(request({ input: [prompt, { type: 'compaction_trigger' }] }));
+    assert.match(await triggered.text(), /response.output_item.done/);
+    compaction = false;
+    const resumed = await postResponses(request({ input: [checkpoint, prompt] }));
+    assert.match(await resumed.text(), /response.completed/);
+    assert.deepEqual(state.wire.map(({ body }) => body.input.at(-1).type), ['compaction_trigger', 'compaction_trigger', 'message']);
+    assert.deepEqual(state.wire[2].body.input.find(item => item.type === 'compaction'), checkpoint);
+    assert.deepEqual(state.wire.map(({ body }) => body.service_tier), ['priority', undefined, undefined]);
+    assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000', '374000', '374000']);
+    assert.equal((await postResponses(request())).status, 503);
+    assert.equal(state.wire.length, 3);
+  }, { monthly: '1496000', fastPricing: true, reply: () => new Response(
+    (compaction ? sseFrame({ type: 'response.output_item.done', item: checkpoint }) : '') + completed, { headers: { 'content-type': 'text/event-stream' } },
+  ) });
+});
+
+if (!stage) test('Codex tool images and files preserve reported usage and never turn binary into input estimates', () => {
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + 'a'.repeat(16384) };
+  const file = { type: 'input_file', filename: 'sample.txt', file_data: 'data:text/plain;base64,SGVsbG8=' };
+  const user = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Summarize' }, file] };
+  const result = { type: 'function_call_output', call_id: 'fixture_call', output: [image] };
+  let partial = false;
+  return codexFixture(async ({ request, rows, state }) => {
+    for (const block of [{ type: 'input_audio', audio_url: 'data:audio/wav;base64,AA==' },
+      { type: 'input_file', file_id: 'file_fixture' }]) {
+      const denied = await postResponses(request({ input: [{ ...user, content: [block] }] }));
+      assert.equal(denied.status, 400);
+    }
+    const send = () => postResponses(request({ input: [user, result] }));
+    assert.match(await (await send()).text(), /response.completed/);
+    partial = true;
+    assert.match(await (await send()).text(), /response.completed/);
+    assert.deepEqual(state.wire.map(({ body }) => body.input.at(-1)), [result, result]);
+    assert.deepEqual(rows().terminals.map(({ amount, unknown }) => [amount, unknown]),
+      [['374000', []], ['250000', ['cached', 'input']]]);
+  }, { monthly: '9999999', capacityAdapter: {
+    audioInput: { enabled: true, models: ['codex/fixture-media'] },
+    pdf: { enabled: true, models: ['codex/fixture-media'] },
+  }, reply: () => new Response(sseFrame({ type: 'response.completed',
+    response: { id: 'fixture', status: 'completed', usage: partial ? { output_tokens: 25 } :
+      { input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 25 } } }), { headers: { 'content-type': 'text/event-stream' } }) });
+});
+
+if (!stage) test('budgeted Codex Responses admits inline screenshots in new and resumed messages', () => {
+  const image = { type: 'input_image', detail: 'original', image_url:
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII=' };
+  const prompt = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect these screenshots' }, image, image] };
+  let missingInput = false;
+  const reply = () => {
+    const usage = missingInput
+      ? { output_tokens: 25 }
+      : { input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 25, total_tokens: 125 };
+    return new Response('data: ' + JSON.stringify({ type: 'response.completed',
+      response: { id: 'fixture', status: 'completed', usage } }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  };
+  return codexFixture(async ({ request, rows, state }) => {
+    const reasoning = { effort: 'medium' };
+    const send = input => postResponses(request({ input, reasoning, service_tier: 'priority' }));
+    const remote = await send([{ ...prompt, content: [{ ...image, image_url: 'http://127.0.0.1/image' }] }]);
+    assert.equal(remote.status, 400);
+    await remote.text();
+    assert.equal(state.wire.length, 0);
+    const first = await send([prompt]);
+    const firstBody = await first.text();
+    assert.equal(first.status, 200, firstBody);
+    const resume = [{ type: 'message', role: 'user',
+      content: [{ type: 'input_text', text: 'Continue from the earlier screenshots.' }] }];
+    missingInput = true;
+    const next = await send([prompt, ...resume]);
+    const nextBody = await next.text();
+    assert.equal(next.status, 200, nextBody);
+    assert.deepEqual(state.wire.map(({ body }) => body.reasoning.effort), ['medium', 'medium']);
+    assert.deepEqual(state.wire.map(({ body }) => body.input.find(item => item.content?.some?.(block => block.type === 'input_image')).content), [prompt.content, prompt.content]);
+    assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000', '500000']);
+    assert.deepEqual(rows().terminals[1].unknown, ['cached', 'input']);
+  }, { reply, fastPricing: true, monthly: '9999999' });
+});
+
+if (!stage) test('budgeted Codex reads a headerless SSE response and refuses an explicit JSON response', () => {
+  let json = false;
+  const reply = () => json
+    ? Response.json({ error: { message: 'fixture non-SSE response' } })
+    : new Response(new TextEncoder().encode([
+      'event: response.created',
+      'data: {"type":"response.created","response":{"id":"fixture","status":"in_progress"}}',
+      '',
+      'event: response.completed',
+      'data: {"type":"response.completed","response":{"id":"fixture","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":25,"total_tokens":125}}}',
+      '', '',
+    ].join('\n')));
+  return codexFixture(async ({ request, rows, state }) => {
+    const send = () => postResponses(request({ service_tier: 'priority' }));
+    const sse = await send();
+    const streamBody = await sse.text();
+    assert.equal(sse.status, 200, streamBody);
+    assert.match(sse.headers.get('content-type'), /^text\/event-stream/);
+    assert.match(streamBody, /response.completed/);
+    json = true;
+    const refused = await send();
+    assert.equal(refused.status, 502);
+    assert.match(await refused.text(), /Accounting response unavailable/);
+    assert.equal(state.wire.length, 2);
+    assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000']);
+  }, { reply, fastPricing: true, monthly: '9999999' });
+});
+
+if (!stage) test('first Codex Fast request loads missing rates without waiting for scheduled sync', () =>
+  codexFixture(async ({ request, rows, state, reopen }) => {
+    const originalFetch = globalThis.fetch;
+    const urls = [];
+    const fastUrl = 'https://learn.chatgpt.com/docs/pricing.md';
+    const standardUrl = 'https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing';
+    state.db.run('DELETE FROM kv WHERE scope = ? AND key = ?', [referenceScope, priceBasis]);
+    globalThis.fetch = async (url, options) => {
+      if (![fastUrl, standardUrl].includes(url)) return originalFetch(url, options);
+      urls.push(url);
+      assert.ok(options.signal instanceof AbortSignal);
+      if (url === standardUrl) {
+        return new Response('<h1>ChatGPT Work and Codex models</h1><table>' +
+          '<tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>' +
+          '<tr><td>GPT-6.2 Sol</td><td>$2</td><td>$0.10</td><td>$10</td></tr></table>');
+      }
+      return new Response([
+        '## Speed multipliers', 'Fast', '| Model | Included usage | Credits / PAYG |',
+        '| --- | --- | --- |', '| GPT-6.2 Sol | 2x | 2x |', 'Ultrafast',
+      ].join('\n'));
+    };
+    try {
+      const send = () => postResponses(request({ service_tier: 'priority' }));
+      const responses = await Promise.all([send(), send()]);
+      for (const response of responses) {
+        const body = await response.text();
+        assert.equal(response.status, 200, body);
+      }
+      assert.deepEqual(urls.toSorted(), [fastUrl, standardUrl].toSorted());
+      await reopen();
+      const persisted = await send();
+      assert.equal(persisted.status, 200, persisted.status === 200 ? undefined : await persisted.text());
+      await persisted.text();
+      assert.equal(urls.length, 2);
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000', '748000', '748000']);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, { monthly: '9999999' }));
+
+if (!stage) test('Codex Fast refuses before dispatch when the published rates are unavailable', t =>
+  codexFixture(async ({ request, state, rows }) => {
+    const realNow = Date.now;
+    t.mock.method(Date, 'now', () => realNow() + 31_000);
+    const originalFetch = globalThis.fetch;
+    const urls = [];
+    globalThis.fetch = async (url, options) => {
+      if (url !== 'https://learn.chatgpt.com/docs/pricing.md') return originalFetch(url, options);
+      urls.push(url);
+      return new Response(null, { status: 503 });
+    };
+    try {
+      for (let i = 0; i < 2; i++) {
+        const fast = await postResponses(request({ service_tier: 'priority' }));
+        assert.equal(fast.status, 503);
+        await fast.text();
+      }
+      assert.equal(urls.length, 1);
+      assert.equal(state.wire.length, 0);
+      assert.deepEqual(rows(), { attempts: [], terminals: [] });
+      const standard = await postResponses(request());
+      assert.equal(standard.status, 200, standard.status === 200 ? undefined : await standard.text());
+      await standard.text();
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), [codexFixtureLimit]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }));
 
 if (!stage) test('two Codex models share one budget and use their own synchronized prices', () =>
   codexFixture(async ({ request, rows, state, totals }) => {
-    for (const target of ['gpt-6.2-sol', 'gpt-6.1-terra']) {
+    for (const target of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
       const response = await postResponses(request({ model: `codex/${target}` }));
       assert.equal(response.status, 200);
       assert.match(await response.text(), /response.completed/);
     }
-    assert.deepEqual(state.wire.map(({ body }) => body.model), ['gpt-6.2-sol', 'gpt-6.1-terra']);
+    assert.deepEqual(state.wire.map(({ body }) => body.model), ['gpt-6.2-sol', 'gpt-6.2-astra']);
+    assert.deepEqual(state.wire.map(({ headers }) => headers['x-openai-internal-codex-responses-lite']), ['true', undefined]);
     assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['374000', '187000']);
     assert.equal(totals().monthly, '561000');
     assert.equal((await postResponses(request())).status, 503);
     assert.equal(state.wire.length, 2);
-  }, { monthly: '561000', additionalPrices: { 'gpt-6.1-terra': { input: '1', cached: '0.05', output: '5' } } }));
+  }, { monthly: '561000', additionalPrices: { 'gpt-6.2-astra': { input: '1', cached: '0.05', output: '5' } } }));
 
 if (!stage) test('router accounts for two selected Codex connections without a binding mount', () =>
   codexFixture(async ({ request, rows, state, totals }) => {
@@ -1389,6 +1625,19 @@ if (stage === undefined) {
     });
   }
 
+  test('Codex Chat maps fast to priority and uses the Fast tariff', () =>
+    codexFixture(async ({ state, rows }) => {
+      const response = await postResponses(new Request('https://fixture.invalid/v1/chat/completions', {
+        method: 'POST', headers: { authorization: 'Bearer fixture-client' },
+        body: JSON.stringify({ model: 'codex/gpt-6.2-sol', messages: [{ role: 'user', content: 'hello' }],
+          stream: true, service_tier: 'fast' }),
+      }));
+      assert.equal(response.status, 200, response.status === 200 ? undefined : await response.text());
+      await response.text();
+      assert.deepEqual(state.wire.map(({ body }) => body.service_tier), ['priority']);
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['748000']);
+    }, { fastPricing: true }));
+
   test('Codex Chat preserves multiline terminals and distinguishes cutoffs in JSON and SSE', async () => {
     let reason;
     const reply = () => {
@@ -1627,11 +1876,15 @@ if (stage === undefined) {
       if (tls) {
         closeLoopback = await startLoopback(upstream, reply, false, false, {
           pathname: '/backend-api/codex/responses',
-          headerNames: ['authorization', 'chatgpt-account-id', 'content-type'],
+          headerNames: ['authorization', 'chatgpt-account-id', 'content-type', 'x-openai-internal-codex-responses-lite'],
         });
       }
       const accounting = {
-        provider: 'codex', stream: true, validateInput: body => assert.equal(typeof body.input, 'string'),
+        provider: 'codex', stream: true, validateInput(body, chatCompletions) {
+          assert.equal(chatCompletions, false);
+          assert.equal(typeof body.input, 'string');
+          return body;
+        },
         async prepare({ url, options, proxyOptions, provider, model }) {
           assert.equal(url, 'https://chatgpt.com/backend-api/codex/responses');
           let send = async () => reply();
@@ -1666,6 +1919,12 @@ if (stage === undefined) {
       db = await createNodeSqliteAdapter(path);
       ledger = createNodeAttemptLedger(db);
       assert.equal(ledger.totals('fixture-key', now).monthly, '250000');
+      const range = { keyId: 'fixture-key', startAt: '2026-11-01T00:00:00.000Z', endAt: '2026-12-01T00:00:00.000Z' };
+      const settled = ledger.readOverviewUsage(range);
+      assert.deepEqual(settled.map(({ attemptId, amountNanoUsd, unknown }) => [attemptId, amountNanoUsd, unknown]),
+        [['codex-1', '250000', ['input']]]);
+      assert.deepEqual(ledger.readOverviewUsage({ ...range, keyId: 'some-other-key' }), []);
+      assert.deepEqual(ledger.readOverviewUsage({ ...range, endAt: now }), []);
       const exhausted = await request('/v1/responses', FORMATS.OPENAI_RESPONSES);
       assert.equal(exhausted.response.status, 503);
       const alternate = await request('/v1/chat/completions', FORMATS.OPENAI);
@@ -1679,11 +1938,24 @@ if (stage === undefined) {
         const [wire] = upstream.wire;
         assert.deepEqual(wire.headers, {
           authorization: 'Bearer fixture-token', 'chatgpt-account-id': 'fixture-account', 'content-type': 'application/json',
+          'x-openai-internal-codex-responses-lite': 'true',
         });
         assert.equal(wire.body.model, 'gpt-6.2-sol');
         assert.equal(wire.body.stream, true);
         assert.equal(wire.body.store, false);
       }
+      const history = [];
+      for (let index = 0; index < 105; index++) {
+        const attemptId = `overview-${String(index).padStart(3, '0')}`;
+        const attempt = ledger.prepare({ attemptId, keyId: 'fixture-key', bindingGeneration: '1', provider: 'codex',
+          model: 'gpt-6.2-sol', startedAt: now,
+          price: { currency: 'USD', unit: 'USD/1M tokens', revision: 'fixture', rates: { input: '2', output: '10' } },
+        });
+        attempt.settle(responsesTokenUsage({ output_tokens: 25 }));
+        history.push(attemptId);
+      }
+      assert.deepEqual(ledger.readOverviewUsage(range).map(item => item.attemptId), ['codex-1', ...history]);
+      assert.equal(ledger.totals('fixture-key', now).monthly, '26500000');
     } finally {
       await closeLoopback?.();
       db.close();
@@ -1697,6 +1969,7 @@ const failedClaude = { type: 'error', error: { type: 'authentication_error', mes
 for (const provider of stage ? [] : ['codex', 'claude']) {
   for (const scenario of ['reactive', 'success', ...(tls ? ['strict-pool', 'pool-changed'] : []), 'proactive', 'auth-failure', 'usage-absent', '403', 'expired-403', 'limit', 'acl', 'rotation', 'write-refused', 'cancelled']) {
     test(`OAuth accounting ${provider} ${scenario}`, async () => {
+      const fast = provider === 'codex' && scenario === 'success';
       let sends = 0, auth = 0;
       const id = 'fixture-' + provider;
       const target = provider === 'claude' ? 'claude-sonnet-5' : 'gpt-6.2-sol';
@@ -1749,7 +2022,7 @@ for (const provider of stage ? [] : ['codex', 'claude']) {
           return Response.json({ access_token: 'fixture-new', refresh_token: 'fixture-rotated', expires_in: 3600 },
             { status: scenario === 'auth-failure' ? 400 : 200 });
         };
-        const response = provider === 'codex' ? await postResponses(new Request(request(), { signal: controller.signal })) : await postMessages(new Request('https://fixture.invalid/v1/messages', {
+        const response = provider === 'codex' ? await postResponses(new Request(request(fast ? { service_tier: 'priority' } : {}), { signal: controller.signal })) : await postMessages(new Request('https://fixture.invalid/v1/messages', {
           method: 'POST', signal: controller.signal, headers: { authorization: 'Bearer fixture-client' }, body: JSON.stringify({ model: 'claude/' + target,
             stream: false, max_tokens: 20, messages: [{ role: 'user', content: 'fixture' }] }) }));
         assert.ifError(state.serverError);
@@ -1759,12 +2032,16 @@ for (const provider of stage ? [] : ['codex', 'claude']) {
         assert.equal(sends, ['success','strict-pool','reactive','expired-403'].includes(scenario) ? 2 : scenario === 'auth-failure' ? 0 : 1);
         if (['success','strict-pool'].includes(scenario)) {
           assert.equal(rows().terminals.length, 2);
-          assert.equal(totals().monthly, provider === 'codex' ? '40000' : '211800');
+          assert.equal(totals().monthly, provider === 'codex' ? (fast ? '80000' : '40000') : '211800');
         }
         if (['reactive','success','strict-pool','expired-403','proactive'].includes(scenario)) {
           assert.equal(state.wire.at(-1).headers.authorization, 'Bearer fixture-new');
           assert.equal(rows().attempts.length, sends);
           assert.equal(new Set(rows().attempts.map(x => x.attemptId)).size, sends);
+        }
+        if (fast) {
+          assert.deepEqual(state.wire.map(({ body }) => body.service_tier), ['priority', 'priority']);
+          assert.deepEqual(rows().attempts.map(({ price }) => price.revision), [fastPriceBasis, fastPriceBasis]);
         }
         const stored = JSON.parse(state.db.get('SELECT data FROM providerConnections WHERE id = ?', [id]).data);
         if (scenario === 'rotation') assert.equal(stored.refreshToken, 'peer');
@@ -1779,7 +2056,7 @@ for (const provider of stage ? [] : ['codex', 'claude']) {
         ? withStrictTunnel(() => ctx.state.endpoint, tunnel => exercise(ctx, tunnel))
         : exercise(ctx);
       const monthly = scenario === 'limit' ? '1' : '9999999';
-      if (provider === 'codex') return codexFixture(run, { monthly, reply });
+      if (provider === 'codex') return codexFixture(run, { monthly, reply, fastPricing: fast });
       const bindingPath = '/run/9router/accounting-binding.json';
       fs.writeFileSync(bindingPath, JSON.stringify({ clientKeyId: 'fixture-key', claudeBinding: { connectionId: id, serviceTier: 'standard' } }));
       try {

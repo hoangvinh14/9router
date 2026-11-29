@@ -3,31 +3,143 @@ import { randomUUID } from 'node:crypto';
 import { prepareAccountedDirectPost } from '../../../open-sse/utils/proxyFetch.js';
 import { unavailable } from './attempt-payload.js';
 import { openaiToOpenAIResponsesRequest } from '../../../open-sse/translator/request/openai-responses.js';
-import { codexStandardReferenceKey } from '../pricing/constants.js';
+import { codexFastReferenceKey, codexRequestPriceKey } from '../pricing/constants.js';
 import { responsesTokenUsage } from './responses-usage.js';
+import { normalizeResponsesInput } from '../../../open-sse/translator/formats/responsesApi.js';
+import { fetchImageAsBase64 } from '../../../open-sse/translator/concerns/image.js';
 import { budgetInstant } from './budget-windows.js';
 import { estimateInputTokens } from '../../../open-sse/utils/usageTracking.js';
 import { codexAccountId, selectedAccountProxy } from './node-anthropic-account.js';
+import { isCodexResponsesLiteModel } from '../../../open-sse/providers/registry/codex.js';
 
 const endpoint = 'https://chatgpt.com/backend-api/codex/responses';
 const fields = new Set(['model', 'input', 'instructions', 'tools', 'tool_choice', 'stream', 'store',
-  'reasoning', 'include', 'prompt_cache_key', 'text', 'parallel_tool_calls']);
-const itemTypes = new Set(['message', 'reasoning', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output']);
+  'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'text', 'parallel_tool_calls', 'service_tier']);
+const liteHeader = 'x-openai-internal-codex-responses-lite';
+const itemTypes = new Set(['message', 'reasoning', 'function_call', 'function_call_output', 'custom_tool_call', 'custom_tool_call_output',
+  'compaction', 'context_compaction', 'compaction_summary', 'compaction_trigger', 'configuration_update',
+  'tool_search_call', 'tool_search_output', 'web_search_call']);
 
-const chatFields = new Set(['model', 'messages', 'stream', 'reasoning_effort', 'tools', 'prompt_cache_key', 'stream_options']);
+const chatFields = new Set(['model', 'messages', 'stream', 'reasoning_effort', 'tools', 'prompt_cache_key', 'stream_options', 'service_tier']);
 const plainText = content => typeof content === 'string' || (Array.isArray(content) && content.length > 0 &&
   content.every(block => block?.type === 'text' && typeof block.text === 'string' &&
     Object.keys(block).every(key => key === 'type' || key === 'text')));
 const functionName = name => typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
+const isClientTool = tool => tool && (['function', 'custom'].includes(tool.type) ||
+  tool.type === 'tool_search' && tool.execution === 'client');
+const validTool = tool => isClientTool(tool) || tool?.type === 'namespace' &&
+  Array.isArray(tool.tools) && tool.tools.every(isClientTool);
+const litePrefixFields = new Set(['type', 'id', 'role', 'tools']);
+const agentMessageFields = new Set(['type', 'id', 'author', 'recipient', 'content']);
+const compactTypes = new Set(['compaction', 'context_compaction', 'compaction_summary']);
+const inlineImage = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+const inlineFile = /^data:(?:application\/pdf|text\/(?:plain|markdown|csv));base64,[A-Za-z0-9+/]+={0,2}$/i;
+const localFeatureError = (feature, message) => Object.assign(new Error(message), { code: 'codex_budget_input', feature });
+
+function validateTool(tool) {
+  if (['web_search', 'web_search_preview'].includes(tool?.type)) {
+    throw localFeatureError('web_search', 'Codex hosted web search is unavailable with Budget because its per-call charge is not configured.');
+  }
+  if (tool?.type === 'namespace' && Array.isArray(tool.tools)) {
+    for (const member of tool.tools) validateTool(member);
+  }
+  if (!validTool(tool)) throw localFeatureError('tool', 'This Codex tool type or execution mode is unsupported with Budget.');
+}
+
+function isRemoteImage(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function validMediaBlock(block, allowRemote) {
+  if (block?.type === 'input_audio') {
+    throw localFeatureError('input_audio', 'The selected Codex OAuth endpoint does not accept audio input.');
+  }
+  if (block?.type === 'input_file' || block?.type === 'input_image') {
+    if (Object.hasOwn(block, 'file_id')) {
+      throw localFeatureError('file_id', 'File IDs cannot be resolved for the selected Codex OAuth account. Attach the file inline.');
+    }
+    if (block.type === 'input_file') {
+      if (typeof block.file_data === 'string' && inlineFile.test(block.file_data) &&
+          typeof block.filename === 'string' && block.filename && !Object.hasOwn(block, 'file_url')) return true;
+      throw localFeatureError('input_file', 'Codex Budget requires an inline base64 PDF or text file with a filename.');
+    }
+    if (typeof block.image_url === 'string' && (inlineImage.test(block.image_url) || allowRemote && isRemoteImage(block.image_url)) &&
+        (block.detail === undefined || ['auto', 'low', 'high', 'original'].includes(block.detail)) &&
+        Object.keys(block).every(key => ['type', 'image_url', 'detail'].includes(key))) return true;
+    throw localFeatureError('input_image', 'Codex requires an inline PNG, JPEG, WebP, GIF or a public image URL.');
+  }
+  return false;
+}
+
+function validCodexInputItem(item, responsesLite, allowRemote) {
+  if (!item) return false;
+  if (item.type === 'additional_tools') {
+    if (!responsesLite || item.role !== 'developer' || !Object.keys(item).every(key => litePrefixFields.has(key)) ||
+        (item.id !== undefined && typeof item.id !== 'string') || !Array.isArray(item.tools)) return false;
+    item.tools.forEach(validateTool);
+    return true;
+  }
+  if (item.type === 'agent_message') {
+    return Object.keys(item).every(key => agentMessageFields.has(key)) &&
+      (item.id === undefined || typeof item.id === 'string') &&
+      typeof item.author === 'string' && item.author.length > 0 &&
+      typeof item.recipient === 'string' && item.recipient.length > 0 &&
+      Array.isArray(item.content) && item.content.length > 0 &&
+      item.content.every(block => block?.type === 'input_text' && typeof block.text === 'string' &&
+        Object.keys(block).every(key => key === 'type' || key === 'text'));
+  }
+  const type = item.type ?? (item.role && 'message');
+  if (!itemTypes.has(type)) return false;
+  if (compactTypes.has(type)) return typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0;
+  if (type === 'compaction_trigger') return Object.keys(item).length === 1;
+  if (type === 'configuration_update') return item.reasoning && typeof item.reasoning === 'object' && !Array.isArray(item.reasoning);
+  if (type === 'tool_search_output') {
+    if (!Array.isArray(item.tools) || item.execution !== 'client') return false;
+    item.tools.forEach(validateTool);
+  }
+  if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+    if (Array.isArray(item.output) && !item.output.every(block => block &&
+      (['input_text', 'encrypted_content'].includes(block.type) || validMediaBlock(block, allowRemote)))) return false;
+  }
+  return !Array.isArray(item.content) || item.content.every(block =>
+    block && (['input_text', 'output_text', 'refusal'].includes(block.type) ||
+      type === 'message' && item.role === 'user' && validMediaBlock(block, allowRemote)));
+}
 
 function estimateCodexInput(body) {
   if (!Array.isArray(body.input)) return estimateInputTokens(body);
+  // The base64 payload and opaque checkpoint are not measures of upstream tokens.
+  const hasOpaqueInput = body.input.some(item => compactTypes.has(item.type) ||
+    [item.content, item.output].some(parts => Array.isArray(parts) && parts.some(block =>
+      ['input_image', 'input_file', 'input_audio', 'encrypted_content'].includes(block?.type))));
+  if (hasOpaqueInput) return 0;
   const input = body.input.map(item => {
-    if (item.type !== 'reasoning' || !Object.hasOwn(item, 'encrypted_content')) return item;
     const { encrypted_content, ...visible } = item;
     return visible;
   });
   return estimateInputTokens({ ...body, input });
+}
+
+async function inlineRemoteImages(body, signal) {
+  if (!Array.isArray(body.input)) return body;
+  for (const item of body.input) {
+    for (const blocks of [item.content, item.output]) {
+      if (!Array.isArray(blocks)) continue;
+      for (const part of blocks) {
+        if (part?.type !== 'input_image' || !isRemoteImage(part.image_url)) continue;
+        const inline = await fetchImageAsBase64(part.image_url, { signal, timeoutMs: 15000 });
+        if (!inline) throw localFeatureError('input_image', 'Codex could not load the image URL. Attach a supported image inline.');
+        part.image_url = inline.url;
+      }
+    }
+  }
+  return body;
 }
 
 function chatInput(model, body) {
@@ -105,10 +217,13 @@ function messagesInput(model, body) {
   return result;
 }
 
-export function createCodexDispatchContext({ identity, routeProof, credentials, profile, model = profile.model, endpoint: ingress, clock }) {
+export function createCodexDispatchContext({ identity, routeProof, credentials, profile, model = profile.model, endpoint: ingress, body, clock }) {
   const { connectionId, accessToken, providerSpecificData } = credentials;
   const accountId = codexAccountId(providerSpecificData);
-  const priceBasis = codexStandardReferenceKey(model);
+  const priceBasis = codexRequestPriceKey(model, body?.service_tier);
+  const expectedWireTier = priceBasis === codexFastReferenceKey(model) ? 'priority' : undefined;
+  const responsesLite = isCodexResponsesLiteModel(model);
+  const compact = ingress === '/v1/responses/compact';
   const selectedProxy = selectedAccountProxy(providerSpecificData);
   if (profile.provider !== 'codex' || profile.auth !== 'oauth' || profile.producerAdmitted !== true ||
       profile.connectionId !== connectionId || profile.accountId !== accountId || credentials.authType !== 'oauth' || credentials.apiKey ||
@@ -116,17 +231,27 @@ export function createCodexDispatchContext({ identity, routeProof, credentials, 
   let validated = false;
   let prepared = false;
 
-  function validate(body) {
-    if (!body || Object.keys(body).some(key => !fields.has(key)) || body.stream !== true ||
+  function validate(body, allowRemote = false) {
+    if (!body || codexRequestPriceKey(model, body.service_tier) !== priceBasis || Object.keys(body).some(key => !fields.has(key)) || body.stream !== true ||
+        (body.client_metadata !== undefined && (!body.client_metadata || typeof body.client_metadata !== 'object' ||
+          Array.isArray(body.client_metadata) || Object.values(body.client_metadata).some(value => typeof value !== 'string'))) ||
         (body.store !== undefined && body.store !== false) ||
         (body.include !== undefined && !(Array.isArray(body.include) && body.include.length === 1 &&
           body.include[0] === 'reasoning.encrypted_content')) ||
         !(typeof body.input === 'string' && body.input.trim() || Array.isArray(body.input) && body.input.length &&
-          body.input.every(item => item && itemTypes.has(item.type ?? (item.role && 'message')) &&
-            (!Array.isArray(item.content) || item.content.every(block =>
-              block && ['input_text', 'output_text', 'refusal'].includes(block.type))))) ||
-        (body.tools !== undefined && (!Array.isArray(body.tools) ||
-          body.tools.some(tool => !tool || !['function', 'custom'].includes(tool.type))))) throw unavailable();
+          body.input.every(item => validCodexInputItem(item, responsesLite, allowRemote)))) {
+      throw localFeatureError('request_shape', 'Invalid or unsupported Codex Responses request with Budget.');
+    }
+    if (body.tools !== undefined && !(responsesLite && body.tools === null)) {
+      if (!Array.isArray(body.tools)) throw localFeatureError('tools', 'Codex tools must be an array.');
+      body.tools.forEach(validateTool);
+    }
+    if (Array.isArray(body.input)) {
+      const trigger = body.input.findIndex(item => item.type === 'compaction_trigger');
+      if (trigger >= 0 && trigger !== body.input.length - 1) {
+        throw localFeatureError('compaction_trigger', 'The Codex compaction trigger must be the final input item.');
+      }
+    }
   }
 
   return Object.freeze({
@@ -134,20 +259,32 @@ export function createCodexDispatchContext({ identity, routeProof, credentials, 
     stream: true,
     validateInput(body, chatCompletions = false) {
       if (validated || ![model, `codex/${model}`].includes(body?.model)) throw unavailable();
-      const input = ingress === '/v1/messages' ? messagesInput(model, body) : chatCompletions ? chatInput(model, body) : body;
-      validate(input);
+      let input = ingress === '/v1/messages' ? messagesInput(model, body) : chatCompletions ? chatInput(model, body) : body;
+      if (compact) {
+        input = { ...input, stream: true };
+        validate(input, true);
+        const history = normalizeResponsesInput(input.input);
+        if (history.some(item => item.type === 'compaction_trigger')) {
+          throw localFeatureError('compaction_trigger', 'The Codex compact endpoint adds the compaction trigger.');
+        }
+        input = { ...input, input: [...history, { type: 'compaction_trigger' }] };
+      }
+      validate(input, true);
       validated = true;
       return input;
     },
+    prepareInput: inlineRemoteImages,
     async prepare({ url, options, proxyOptions, provider, model: selectedModel, stream }) {
       if (prepared || !validated || provider !== 'codex' || selectedModel !== model || url !== endpoint || stream !== true) throw unavailable();
       prepared = true;
       const body = JSON.parse(options.body);
       validate(body);
       const headers = new Headers(options.headers);
-      if (body.model !== model || body.store !== false || headers.get('authorization') !== `Bearer ${accessToken}` ||
+      if (body.model !== model || body.service_tier !== expectedWireTier || body.store !== false || headers.get('authorization') !== `Bearer ${accessToken}` ||
           headers.get('chatgpt-account-id') !== accountId || headers.get('content-type') !== 'application/json' ||
-          headers.has('x-openai-internal-codex-responses-lite')) throw unavailable();
+          headers.get(liteHeader) !== (responsesLite ? 'true' : null) ||
+          (responsesLite && (body.tools !== null || !Array.isArray(body.input) ||
+            !body.input.some(item => item.type === 'additional_tools')))) throw unavailable();
 
       const { proof, price } = await identity.bindCodexAccount(routeProof, connectionId, accessToken, accountId, priceBasis, selectedProxy);
       const initiate = await prepareAccountedDirectPost(url, options, proxyOptions, selectedProxy);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readlinkSync } from 'node:fs';
 import { test } from 'node:test';
-import { parseCodexStandardReferences } from '../../src/lib/accounting/exact-money.js';
+import { codexFastPriceSnapshot, parseCodexFastReferences, parseCodexStandardReferences } from '../../src/lib/accounting/exact-money.js';
 import { responsesTokenUsage } from '../../src/lib/accounting/responses-usage.js';
 import { terminalCost } from '../../src/lib/accounting/terminal-cost.js';
 
@@ -83,6 +83,25 @@ test('Codex Standard reference uses the published USD rates and includes cache w
     input_tokens_details: { cached_tokens: 40, cache_write_tokens: 60 },
   }, 'included-in-input');
   assert.equal(terminalCost(usage, snapshot).amountNanoUsd, '374000');
+});
+
+test('Codex Fast rates use the published Credits / PAYG column for each model', () => {
+  const row = '| GPT-6.2 Sol<br />GPT-6.2 Astra | 2x | 2x |';
+  const card = [
+    '## Speed multipliers', '', 'Fast', '',
+    '| Model | Included usage | Credits / PAYG |', '| --- | --- | --- |', row,
+    '| GPT-6.1 Sol | 2.5x | 2x |', '',
+    'Ultrafast', '', row.replaceAll('2x', '6x'), '## Token rates',
+  ].join('\n');
+  const references = parseCodexFastReferences(card, 42);
+  assert.equal(Object.keys(references).length, 3);
+  assert.equal(references['openai:codex-fast/gpt-6.1-sol:v1'].multiplier, '2');
+  const standard = { ...price, revision: 'openai:codex/gpt-6.2-sol:standard:v1' };
+  const fast = codexFastPriceSnapshot(standard, references['openai:codex-fast/gpt-6.2-sol:v1']);
+  assert.deepEqual({ ...fast.rates }, { input: '4', cached: '0.5', output: '20' });
+  assert.equal(terminalCost(responsesTokenUsage(usage), fast).amountNanoUsd, '75260000');
+  assert.throws(() => parseCodexFastReferences(card.replace(row, row + '\n' + row), 42), /Invalid Codex Fast model/);
+  assert.throws(() => codexFastPriceSnapshot(standard, references['openai:codex-fast/gpt-6.1-sol:v1']));
 });
 
 test('OpenAI Standard keeps known output when write details are missing or contradict the requested TTL', async () => {

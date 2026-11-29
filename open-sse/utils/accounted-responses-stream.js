@@ -51,7 +51,12 @@ export function createAccountedResponsesStream(settle, onTerminal, priceCacheWri
           if (!render) controller.enqueue(encoder.encode(output));
           continue;
         }
-        const event = JSON.parse(data);
+        let event;
+        try {
+          event = JSON.parse(data);
+        } catch {
+          throw new Error("Invalid JSON in Responses SSE frame");
+        }
         if (typeof event?.type !== "string" || names.length > 1 ||
             (names.length === 1 && names[0].slice(6).trim() !== event.type)) {
           throw new Error("Invalid Responses SSE event type");
@@ -73,7 +78,7 @@ export function createAccountedResponsesStream(settle, onTerminal, priceCacheWri
             (status === "incomplete" && meteredIncompleteReasons.has(event.response.incomplete_details?.reason));
           const rawUsage = metered ? event.response.usage : null;
           const reported = mapUsage ? mapUsage(rawUsage) : responsesTokenUsage(rawUsage, priceCacheWrites);
-          const usage = status === "completed" && inputEstimate > 0
+          const usage = status === "completed" && priceCacheWrites === "included-in-input"
             ? estimateMissingCodexUsage(reported, rawUsage, inputEstimate, estimateOutputTokens(outputCharacters))
             : reported;
           const evidence = priceCacheWrites === "included-in-input" || status === "completed" || usage.components.length

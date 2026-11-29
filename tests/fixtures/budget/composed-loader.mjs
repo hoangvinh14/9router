@@ -43,7 +43,7 @@ const realAppImports = new Map([
 
 export function resolve(specifier, context, nextResolve) {
   const parent = context.parentURL;
-  if (['messages', 'responses'].some(path => parent === `${root}src/app/api/v1/${path}/route.js`)) {
+  if (['messages', 'responses', 'responses/compact'].some(path => parent === `${root}src/app/api/v1/${path}/route.js`)) {
     if (specifier === '@/sse/handlers/chat.js') return nextResolve(chat, context);
     if (specifier === 'open-sse/translator/index.js') return nextResolve('data:text/javascript,export const initTranslators=()=>{};', context);
     if (specifier.startsWith('@/lib/accounting/')) return nextResolve(root + specifier.replace('@/', 'src/'), context);
@@ -88,6 +88,9 @@ export function resolve(specifier, context, nextResolve) {
   if (specifier === '../config/providers.js' && providerConfigParents.has(parent)) return nextResolve(providerConfig, context);
   if (parent === core && specifier === '../executors/index.js') {
     return nextResolve(`data:text/javascript,import {DefaultExecutor} from '${root}open-sse/executors/default.js';import {CodexExecutor} from '${root}open-sse/executors/codex.js';export const getExecutor=provider=>provider==='codex'?new CodexExecutor():new DefaultExecutor(provider);`, context);
+  }
+  if (parent === root + 'open-sse/translator/concerns/image.js' && specifier === 'undici' && !process.env.BUDGET_COMPOSED_TLS) {
+    return nextResolve('data:text/javascript,export function fetch() { throw new Error("Unexpected image request"); } export class Agent { constructor() { throw new Error("Unexpected image request"); } }', context);
   }
   if (parent === codex) {
     if (specifier === '../translator/concerns/image.js') {

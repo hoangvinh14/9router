@@ -5,7 +5,7 @@ import { withCodexReviewModels } from "../models/helpers.js";
 const CODEX_CLI_VERSION = "0.167.1";
 const GPT_6_LITE_THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
-export default {
+const codex = {
   id: "codex",
   priority: 30,
   alias: "cx",
@@ -129,3 +129,10 @@ export default {
     usage: true,
   },
 };
+
+export function isCodexResponsesLiteModel(model) {
+  const baseId = String(model || "").replace(/\([^()]+\)\s*$/, "");
+  return codex.models.some(entry => entry.id === baseId && entry.responsesLite === true);
+}
+
+export default codex;

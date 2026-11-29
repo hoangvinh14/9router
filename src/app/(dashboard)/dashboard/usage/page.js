@@ -14,6 +14,8 @@ const PERIODS = [
   { value: "30d", label: "30D" },
   { value: "60d", label: "60D" },
   { value: "all", label: "All" },
+  { value: "budget-week", label: "Budget week" },
+  { value: "budget-month", label: "Budget month" },
 ];
 
 export default function UsagePage() {
@@ -28,7 +30,7 @@ function UsageContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
 
-  const [period, setPeriod] = useState("today");
+  const [period, setPeriod] = useState(searchParams.get("keyId") ? "budget-week" : "today");
 
   const tabFromUrl = searchParams.get("tab");
   const activeTab = tabFromUrl && ["overview", "logs", "details", "budget"].includes(tabFromUrl)
@@ -39,7 +41,7 @@ function UsageContent() {
     if (value === activeTab) return;
     const params = new URLSearchParams(searchParams);
     params.set("tab", value);
-    if (value !== "budget") params.delete("keyId");
+
     router.push(`/dashboard/usage?${params.toString()}`, { scroll: false });
   };
 
@@ -70,7 +72,7 @@ function UsageContent() {
 
       {activeTab === "overview" && (
         <Suspense fallback={<CardSkeleton />}>
-          <UsageStats period={period} setPeriod={setPeriod} hidePeriodSelector />
+          <UsageStats period={period} setPeriod={setPeriod} keyId={searchParams.get("keyId")} hidePeriodSelector />
         </Suspense>
       )}
       {activeTab === "logs" && <RequestLogger />}

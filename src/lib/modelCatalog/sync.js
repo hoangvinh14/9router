@@ -6,30 +6,12 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CODEX_USD_PRICING_URL, parseCodexStandardReferences } from "../accounting/exact-money.js";
-import { makeKv } from "../db/helpers/kvStore.js";
+import { syncBudgetReference, syncCodexBudgetReferences } from "./budget-reference-sync.js";
 import { CLAUDE_STANDARD_PRICING_URL, parseClaudeStandardReferences } from "../pricing/claude-standard-reference.js";
-import { BUDGET_REFERENCE_SCOPE } from "../pricing/constants.js";
 import { CATALOG_FILE, CATALOG_RAW_FILE, CATALOG_VERSION, invalidateCatalog, installCatalogSource } from "open-sse/providers/catalogOverride.js";
 
 import { OPENAI_CATALOG_URL as CATALOG_URL, syncOpenAIStandardReferences } from "../pricing/openai-standard-reference.js";
 const FETCH_TIMEOUT_MS = 60000;
-const referencePricing = makeKv(BUDGET_REFERENCE_SCOPE);
-
-async function syncBudgetReference(url, parse, accept = "text/markdown") {
-  try {
-    const response = await fetch(url, {
-      headers: { accept }, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!response.ok) return false;
-    const prices = parse(await response.text(), Date.now());
-    await referencePricing.setMany(prices);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export const SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const STARTUP_DELAY_MS = 60 * 1000;   // let the server boot and serve first requests
 const RETRY_DELAY_MS = 30 * 60 * 1000;
@@ -287,7 +269,7 @@ export function startModelCatalogSync() {
     timer = setTimeout(async () => {
       const [catalog, codexPricing, claudePricing] = await Promise.all([
         syncModelCatalog(),
-        syncBudgetReference(CODEX_USD_PRICING_URL, parseCodexStandardReferences, "text/html"),
+        syncCodexBudgetReferences(),
         syncBudgetReference(CLAUDE_STANDARD_PRICING_URL, parseClaudeStandardReferences),
       ]);
       schedule(catalog && state.openaiPricingSynced && codexPricing && claudePricing ? SYNC_INTERVAL_MS : RETRY_DELAY_MS);

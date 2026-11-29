@@ -27,5 +27,17 @@ export const RATE_UNITS = Object.freeze(Object.fromEntries([
 
 export const CODEX_BUDGET_PRICE = Object.freeze({ provider: 'openai', model: 'gpt-6.2-sol' });
 export const BUDGET_REFERENCE_SCOPE = 'budgetReferencePricing';
-export const codexStandardReferenceKey = model => typeof model === 'string' && /^[a-z0-9][a-z0-9.-]{0,100}$/.test(model)
+const validCodexReferenceModel = model => typeof model === 'string' && /^[a-z0-9][a-z0-9.-]{0,100}$/.test(model);
+export const codexStandardReferenceKey = model => validCodexReferenceModel(model)
   ? `openai:codex/${model}:standard:v1` : null;
+export const CODEX_FAST_REFERENCE_PREFIX = 'openai:codex-fast/';
+export const codexFastReferenceKey = model => validCodexReferenceModel(model)
+  ? `${CODEX_FAST_REFERENCE_PREFIX}${model}:v1` : null;
+
+export function codexRequestPriceKey(model, serviceTier) {
+  if (serviceTier === 'fast' || serviceTier === 'priority') return codexFastReferenceKey(model);
+  if (serviceTier === undefined || serviceTier === 'default' || serviceTier === 'standard') {
+    return codexStandardReferenceKey(model);
+  }
+  return null;
+}

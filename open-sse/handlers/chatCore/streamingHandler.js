@@ -81,7 +81,7 @@ async function createChatCompletionsRenderer(model, includeUsage, messages = fal
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, accountingAttempt, accountedJson = false, allowAccountFallback = false }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, accountingAttempt, accountedJson = false, accountedCompact = false, allowAccountFallback = false }) {
   if (accountingAttempt) {
     const mediaType = providerResponse.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
     const nativeChat = provider === "openai" && sourceFormat === FORMATS.OPENAI && targetFormat === FORMATS.OPENAI;
@@ -92,12 +92,33 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     const messages = provider === 'codex' && sourceFormat === FORMATS.CLAUDE && clientRawRequest?.endpoint === '/v1/messages';
     const nativeResponses = ["openai", "codex"].includes(provider) && (sourceFormat === FORMATS.OPENAI_RESPONSES || chatCompletions || messages) &&
       targetFormat === FORMATS.OPENAI_RESPONSES && typeof accountingAttempt.settleResponses === "function";
-    if ((!nativeClaude && !nativeResponses && !nativeChat) || mediaType !== "text/event-stream" || !providerResponse.body) {
+    // Codex can omit Content-Type on a successful Responses stream. The native
+    // parser still validates the SSE frames and settles only a valid terminal.
+    const headerlessCodex = nativeResponses && provider === "codex" &&
+      providerResponse.status === 200 && mediaType === undefined;
+    if ((!nativeClaude && !nativeResponses && !nativeChat) ||
+        (mediaType !== "text/event-stream" && !headerlessCodex) || !providerResponse.body) {
       await providerResponse.body?.cancel().catch(() => {});
       streamController.handleError(new Error("Invalid accounted SSE response"));
       return { success: false, response: Response.json({ error: { message: "Accounting response unavailable" } }, { status: 502 }) };
     }
-    const onTerminal = () => trackPendingRequest(model, provider, connectionId, false);
+    const onTerminal = () => trackPendingRequest(model, provider, connectionId, false, false, true);
+    let compactResult;
+    let compactItem;
+    const renderCompact = accountedCompact ? (event, terminal) => {
+      if (event.type === 'response.output_item.done' && ['compaction', 'context_compaction'].includes(event.item?.type)) {
+        if (compactItem) throw new Error('Unexpected extra Codex compaction item');
+        compactItem = event.item;
+      }
+      if (terminal && event.type === 'response.completed') {
+        const item = compactItem ?? event.response.output?.find(item => ['compaction', 'context_compaction'].includes(item.type));
+        if (typeof item?.encrypted_content === 'string' && item.encrypted_content) {
+          compactResult = { id: event.response.id, object: 'response.compaction',
+            created_at: event.response.created_at, output: [item], usage: event.response.usage };
+        }
+      }
+      return '';
+    } : null;
     const renderChat = (chatCompletions || messages) && !accountedJson
       ? await createChatCompletionsRenderer(model, body?.stream_options?.include_usage === true, messages)
       : null;
@@ -116,7 +137,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
         accountingAttempt, onTerminal, body.stream_options?.include_usage === true)
       : nativeResponses
       ? createAccountedResponsesStream(usage => accountingAttempt.settleResponses(usage), onTerminal,
-          accountingAttempt.priceCacheWrites, renderChat, accountingAttempt.inputEstimate, accountingAttempt.mapResponsesUsage, firstFrame)
+          accountingAttempt.priceCacheWrites, renderCompact || renderChat, accountingAttempt.inputEstimate, accountingAttempt.mapResponsesUsage, firstFrame)
       : createAccountedAnthropicStream(accountingAttempt, onTerminal, renderer);
     const onAbortTerminal = convertedClaude ? () => new TextEncoder().encode(renderer.render({ type: 'error' }))
       : nativeChat ? () => buildStreamErrorBytes(502, "OpenAI stream ended before completion", FORMATS.OPENAI)
@@ -143,6 +164,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
         await responseBody.pipeTo(new WritableStream());
         return { success: false, accountFallbackProof, response: Response.json({ error: 'Upstream overloaded' }, { status: 503 }) };
       }
+    }
+    if (accountedCompact) {
+      try {
+        await responseBody.pipeTo(new WritableStream());
+        if (compactResult) return { success: true, response: Response.json(compactResult) };
+      } catch { /* EOF or ledger failure before a valid terminal */ }
+      return { success: false, response: Response.json({ error: { message: 'Incomplete Codex compaction response' } }, { status: 502 }) };
     }
     if (convertedClaude && accountedJson) {
       try {

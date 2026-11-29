@@ -1,5 +1,5 @@
 import { getAccountingAdapter } from '../db/driver.js';
-import { codexStandardReferenceKey } from '../pricing/constants.js';
+import { codexFastReferenceKey, codexRequestPriceKey } from '../pricing/constants.js';
 import {
   codexAccountId, credentialDigest, readAnthropicWorkspace, selectedAccountProxy,
 } from './node-anthropic-account.js';
@@ -26,9 +26,14 @@ export async function createRouterDispatchContext({ endpoint, identity, routePro
 
   if (provider === 'codex') {
     const accountId = codexAccountId(providerSpecificData);
-    const basis = codexStandardReferenceKey(model);
+    const basis = codexRequestPriceKey(model, body?.service_tier);
     if (!accountId || !basis) return null;
-    if (!await identity.bindCodexAccount(routeProof, connectionId, accessToken, accountId, basis, proxy, probe)) return null;
+    const bind = () => identity.bindCodexAccount(routeProof, connectionId, accessToken, accountId, basis, proxy, probe);
+    if (!await bind()) {
+      if (basis !== codexFastReferenceKey(model)) return null;
+      const { ensureCodexFastReferences } = await import('../modelCatalog/budget-reference-sync.js');
+      if (!await ensureCodexFastReferences(model) || !await bind()) return null;
+    }
     const { createCodexDispatchContext } = await import('./codex-dispatch-context.js');
     return createCodexDispatchContext({ ...args, profile: { ...profile, accountId } });
   }

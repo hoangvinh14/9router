@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
 import {
   AreaChart,
@@ -29,29 +29,28 @@ const VIEW_CONFIG = {
   cost:     { dataKey: "cost",     color: "#f59e0b", gradId: "gradCost",     formatter: fmtCost,     label: "Cost" },
 };
 
-export default function UsageChart({ period = "7d" }) {
-  const [data, setData] = useState([]);
-  const [loading, setLoading] = useState(true);
+export default function UsageChart({ period = "7d", scope = null, revision = 0 }) {
+  const [result, setResult] = useState(null);
+  const query = scope || `period=${period}`;
+  const loading = result?.query !== query;
+  const data = loading ? [] : result.points;
   const [viewMode, setViewMode] = useState("tokens");
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/usage/chart?period=${period}`);
-      if (res.ok) {
-        const json = await res.json();
-        setData(json);
-      }
-    } catch (e) {
-      console.error("Failed to fetch chart data:", e);
-    } finally {
-      setLoading(false);
-    }
-  }, [period]);
-
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    const controller = new AbortController();
+    fetch(`/api/usage/chart?${query}`, { signal: controller.signal })
+      .then(res => res.ok ? res.json() : [])
+      .then(json => {
+        if (!controller.signal.aborted) setResult({ query, points: Array.isArray(json) ? json : json.points });
+      })
+      .catch(error => {
+        if (!controller.signal.aborted) {
+          console.error("Failed to fetch chart data:", error);
+          setResult({ query, points: [] });
+        }
+      });
+    return () => controller.abort();
+  }, [query, revision]);
 
   const cfg = VIEW_CONFIG[viewMode];
   const hasData = data.some((d) => (d[cfg.dataKey] || 0) > 0);

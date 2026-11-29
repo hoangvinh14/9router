@@ -50,11 +50,11 @@ test('actual guard uses authoritative credential precedence without granting sha
 
 test('middleware admits only the exact supported ingress and leaves provider selection to the router', async () => {
   const run = (path, method = 'POST') => proxy({ ...request(path, { authorization: 'Bearer controlled' }), method });
-  for (const path of ['/v1/responses', '/v1/chat/completions', '/v1/messages', '/v1/v1/messages']) {
+  for (const path of ['/v1/responses', '/v1/responses/compact', '/v1/chat/completions', '/v1/messages', '/v1/v1/messages']) {
     assert.equal((await run(path)).status, 204);
     assert.equal((await run(path, 'GET')).status, 503);
   }
-  for (const path of ['/api/v1/responses', '/v1/responses/compact']) {
+  for (const path of ['/api/v1/responses', '/api/v1/responses/compact']) {
     assert.equal((await run(path)).status, 503);
   }
 });

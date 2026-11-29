@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useMemo, Fragment } from "react";
+import { nanoUsdToDecimal } from "@/lib/pricing/decimalMoney";
 import PropTypes from "prop-types";
 import Card from "@/shared/components/Card";
 import Badge from "@/shared/components/Badge";
@@ -31,7 +32,7 @@ SortIcon.propTypes = {
 /**
  * Render 3 token or cost cells based on viewMode
  */
-function ValueCells({ item, viewMode, isSummary = false }) {
+function ValueCells({ item, viewMode, isSummary = false, singleCost = false, showBudget = false }) {
   if (viewMode === "tokens") {
     return (
       <>
@@ -48,6 +49,16 @@ function ValueCells({ item, viewMode, isSummary = false }) {
           {fmt(item.totalTokens)}
         </td>
       </>
+    );
+  }
+  if (singleCost) {
+    return (
+      <td className="px-6 py-3 text-right font-medium text-warning">
+        {new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 9 }).format(item.totalCost ?? item.cost ?? 0)}
+        {showBudget && item.budgetAmount && (
+          <span className="block text-xs text-text-muted">Budget ${nanoUsdToDecimal(item.budgetAmount)}</span>
+        )}
+      </td>
     );
   }
   return (
@@ -72,6 +83,8 @@ ValueCells.propTypes = {
   item: PropTypes.object.isRequired,
   viewMode: PropTypes.string.isRequired,
   isSummary: PropTypes.bool,
+  singleCost: PropTypes.bool,
+  showBudget: PropTypes.bool,
 };
 
 /**
@@ -105,18 +118,20 @@ export default function UsageTable({
   renderDetailCells,
   renderSummaryCells,
   emptyMessage,
+  showBudget = false,
+  selectedGroup = null,
 }) {
-  const [expanded, setExpanded] = useState(new Set());
-
-  // Load expanded state from localStorage
-  useEffect(() => {
+  const [expanded, setExpanded] = useState(() => {
+    const keys = new Set();
+    if (tableType === "apiKey" && selectedGroup) keys.add(selectedGroup);
+    if (typeof window === "undefined") return keys;
     try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) setExpanded(new Set(JSON.parse(saved)));
+      for (const key of JSON.parse(localStorage.getItem(storageKey) ?? "[]")) keys.add(key);
     } catch (e) {
       console.error(`Failed to load ${storageKey}:`, e);
     }
-  }, [storageKey]);
+    return keys;
+  });
 
   // Save expanded state to localStorage
   useEffect(() => {
@@ -135,6 +150,7 @@ export default function UsageTable({
     });
   }, []);
 
+  const singleCost = tableType === "apiKey";
   const valueColumns = useMemo(() => {
     if (viewMode === "tokens") {
       return [
@@ -144,13 +160,14 @@ export default function UsageTable({
         { field: "totalTokens", label: "Total Tokens" },
       ];
     }
+    if (singleCost) return [{ field: "cost", label: "Cost" }];
     return [
       { field: "promptTokens", label: "Input Cost" },
       { field: "cachedCost", label: "Cached Cost" },
       { field: "completionTokens", label: "Output Cost" },
       { field: "cost", label: "Total Cost" },
     ];
-  }, [viewMode]);
+  }, [viewMode, singleCost]);
 
   const totalColSpan = columns.length + valueColumns.length;
 
@@ -199,12 +216,12 @@ export default function UsageTable({
                         chevron_right
                       </span>
                       <span className={`font-medium transition-colors ${group.summary.pending > 0 ? "text-primary" : ""}`}>
-                        {group.groupKey}
+                        {group.label ?? group.groupKey}
                       </span>
                     </div>
                   </td>
                   {renderSummaryCells(group)}
-                  <ValueCells item={group.summary} viewMode={viewMode} isSummary />
+                  <ValueCells item={group.summary} viewMode={viewMode} singleCost={singleCost} showBudget={showBudget} isSummary />
                 </tr>
                 {/* Detail rows */}
                 {expanded.has(group.groupKey) && group.items.map((item) => (
@@ -213,7 +230,7 @@ export default function UsageTable({
                     className="group-detail hover:bg-bg-subtle/20 transition-colors"
                   >
                     {renderDetailCells(item)}
-                    <ValueCells item={item} viewMode={viewMode} />
+                    <ValueCells item={item} viewMode={viewMode} singleCost={singleCost} />
                   </tr>
                 ))}
               </Fragment>
@@ -241,6 +258,8 @@ UsageTable.propTypes = {
   })).isRequired,
   groupedData: PropTypes.array.isRequired,
   tableType: PropTypes.string.isRequired,
+  showBudget: PropTypes.bool,
+  selectedGroup: PropTypes.string,
   sortBy: PropTypes.string.isRequired,
   sortOrder: PropTypes.string.isRequired,
   onToggleSort: PropTypes.func.isRequired,
