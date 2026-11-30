@@ -96,7 +96,7 @@ export async function handleChatCore(options) {
   }
 }
 
-async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, accounting = null, allowAccountFallback = false, isAccountSuccessor = false, refreshAccounting, clientSignal, refreshStoredCredentials }) {
+async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onAffinitySuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides, accounting = null, allowAccountFallback = false, isAccountSuccessor = false, refreshAccounting, clientSignal, refreshStoredCredentials }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -671,7 +671,15 @@ async function handleChatCoreInternal({ body, modelInfo, credentials, log, onCre
     return accounting !== null ? { ...failure, accountingRefused: true } : failure;
   }
 
-  const sharedCtx = { allowAccountFallback, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, accountingAttempt };
+  const observeAffinity = accounting === null && onAffinitySuccess;
+  const affinitySse = observeAffinity && providerResponse.body &&
+    providerResponse.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/event-stream";
+  if (affinitySse) {
+    const { observeAffinityStream } = await import("../utils/session-affinity-completion.js");
+    providerResponse = observeAffinityStream(providerResponse, provider, onAffinitySuccess);
+  }
+
+  const sharedCtx = { onAffinitySuccess: observeAffinity && !affinitySse ? onAffinitySuccess : null, allowAccountFallback, provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, accountingAttempt };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 

@@ -3,6 +3,7 @@ import { getSettings, updateSettings } from "@/lib/localDb";
 import { applyOutboundProxyEnv } from "@/lib/network/outboundProxy";
 import { resetComboRotation } from "open-sse/services/combo.js";
 import bcrypt from "bcryptjs";
+import { isSessionAffinityProvider, SESSION_AFFINITY_PROVIDERS } from "@/shared/constants/session-affinity.js";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -41,6 +42,14 @@ export async function PATCH(request) {
 
     // Strip protected secrets before any internal handling sets them
     for (const key of PROTECTED_SETTING_KEYS) delete body[key];
+
+    if (Object.hasOwn(body, "sessionAffinityProviders")) {
+      const enabled = body.sessionAffinityProviders;
+      if (!Array.isArray(enabled) || enabled.length > Object.keys(SESSION_AFFINITY_PROVIDERS).length ||
+        enabled.length !== new Set(enabled).size || !enabled.every(isSessionAffinityProvider)) {
+        return NextResponse.json({ error: "Invalid session affinity providers" }, { status: 400 });
+      }
+    }
 
     // If updating password, hash it
     if (body.newPassword) {

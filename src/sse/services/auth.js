@@ -84,11 +84,15 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
 
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
+    const modelUnsupported = new Set();
     const availableConnections = connections.filter(c => {
+      const enabled = c.providerSpecificData?.enabledModels;
+      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) {
+        modelUnsupported.add(c.id);
+        return false;
+      }
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
-      const enabled = c.providerSpecificData?.enabledModels;
-      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
         const connQuotas = antigravityQuotaCache.get(c.id);
@@ -146,9 +150,21 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
 
     let connection;
+    let affinitySelection;
+    if (options.sessionAffinity && !preferredConnectionId) {
+      try {
+        const { selectAffinityAccount } = await import("@/lib/db/repos/session-affinity-repo.js");
+        const firstAttempt = excludeSet.size === 0;
+        affinitySelection = await selectAffinityAccount(options.sessionAffinity, providerId, availableConnections, modelUnsupported, firstAttempt);
+        if (firstAttempt) options.sessionAffinity.generation = affinitySelection?.generation;
+      } catch {
+        log.warn("AUTH", `${provider} | session affinity lookup failed`);
+      }
+    }
     // Pin to preferred connection if specified and available
-    if (preferredConnectionId) {
-      connection = availableConnections.find((c) => c.id === preferredConnectionId);
+    const preferredId = preferredConnectionId || affinitySelection?.preferredId;
+    if (preferredId) {
+      connection = availableConnections.find((c) => c.id === preferredId);
       if (connection) {
         log.info("AUTH", `${provider} | pinned to ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
       }
@@ -223,6 +239,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
+      ...(affinitySelection?.replaceGeneration ? { affinityReplaceGeneration: affinitySelection.replaceGeneration } : {}),
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,

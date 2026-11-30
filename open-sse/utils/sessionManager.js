@@ -125,6 +125,15 @@ function headerValue(headers, key) {
     return normalizeSessionId(headers[key] ?? headers[key.toLowerCase()]);
 }
 
+export function readAffinityThreadId(client, headers, body) {
+    if (client === "codex") return headerValue(headers, "x-client-request-id");
+    if (client === "claude") {
+        return headerValue(headers, CLAUDE_CODE_SESSION_HEADER) ||
+            normalizeSessionId(extractClaudeCodeSession(body?.metadata?.user_id));
+    }
+    return null;
+}
+
 // Read client-provided session id from headers/body (no generation)
 // Antigravity envelope carries session in request.sessionId; requestId embeds conversation uuid
 const ANTIGRAVITY_CONV_RE = /^[a-z]+\/([0-9a-f-]{36})\//i;
