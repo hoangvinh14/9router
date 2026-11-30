@@ -77,6 +77,17 @@ function validMediaBlock(block, allowRemote) {
   return false;
 }
 
+function validAgentMessageBlock(block) {
+  if (block?.type === 'input_text') {
+    return typeof block.text === 'string' && Object.keys(block).every(key => key === 'type' || key === 'text');
+  }
+  if (block?.type === 'encrypted_content') {
+    return typeof block.encrypted_content === 'string' && block.encrypted_content.length > 0 &&
+      Object.keys(block).every(key => key === 'type' || key === 'encrypted_content');
+  }
+  return false;
+}
+
 function validCodexInputItem(item, responsesLite, allowRemote) {
   if (!item) return false;
   if (item.type === 'additional_tools') {
@@ -91,8 +102,7 @@ function validCodexInputItem(item, responsesLite, allowRemote) {
       typeof item.author === 'string' && item.author.length > 0 &&
       typeof item.recipient === 'string' && item.recipient.length > 0 &&
       Array.isArray(item.content) && item.content.length > 0 &&
-      item.content.every(block => block?.type === 'input_text' && typeof block.text === 'string' &&
-        Object.keys(block).every(key => key === 'type' || key === 'text'));
+      item.content.every(validAgentMessageBlock);
   }
   const type = item.type ?? (item.role && 'message');
   if (!itemTypes.has(type)) return false;
