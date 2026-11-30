@@ -119,6 +119,12 @@ Management domains:
 - Sync/cloud: `src/app/api/sync/*`, `src/app/api/cloud/*`
 - CLI tooling helpers: `src/app/api/cli-tools/*`
 
+### Session Affinity
+
+Open **Settings → Routing Strategy → Session Affinity** and select **Enabled providers**. The list starts empty and applies to new requests as soon as the settings save succeeds. Codex CLI on `/v1/responses` and Claude Code on Anthropic `/v1/messages` are supported for direct requests with an active ordinary API key and a client session ID. Combo, budget, and Compact routes use their existing routing.
+
+Each new session takes the next eligible account in that provider’s rotation. Reusing its assignment extends the two-hour idle timeout. After a failover, the assignment changes when the replacement returns a successful upstream terminal. Rolling back requires clearing the provider’s checkbox. The assignments and per-provider rotation positions persist in SQLite on a single router instance with a retained data volume.
+
 ## 2) SSE + Translation Core
 
 Main flow modules:

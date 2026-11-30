@@ -9,6 +9,7 @@ import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG } from "@/shared/constants/config";
 import { LOCALE_COOKIE, normalizeLocale } from "@/i18n/config";
 import { LOCALE_FLAGS } from "@/shared/constants/locales";
+import { SESSION_AFFINITY_PROVIDERS } from "@/shared/constants/session-affinity.js";
 
 function getLocaleFromCookie() {
   if (typeof document === "undefined") return "en";
@@ -26,6 +27,8 @@ export default function ProfilePage() {
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [isShuttingDown, setIsShuttingDown] = useState(false);
   const [settings, setSettings] = useState({ fallbackStrategy: "fill-first" });
+  const [affinitySaving, setAffinitySaving] = useState(false);
+  const [affinityError, setAffinityError] = useState("");
   const [loading, setLoading] = useState(true);
   const [passwords, setPasswords] = useState({ current: "", new: "", confirm: "" });
   const [passStatus, setPassStatus] = useState({ type: "", message: "" });
@@ -289,6 +292,27 @@ export default function ProfilePage() {
       }
     } catch (err) {
       console.error("Failed to update combo strategy:", err);
+    }
+  };
+
+  const updateSessionAffinityProviders = async (provider, enabled) => {
+    const current = settings.sessionAffinityProviders;
+    const next = enabled ? [...current, provider] : current.filter(id => id !== provider);
+    setAffinitySaving(true);
+    setAffinityError("");
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionAffinityProviders: next }),
+      });
+      if (!res.ok) throw new Error("Unable to save session affinity");
+      const data = await res.json();
+      setSettings(prev => ({ ...prev, sessionAffinityProviders: data.sessionAffinityProviders }));
+    } catch {
+      setAffinityError("Unable to save session affinity. Please try again.");
+    } finally {
+      setAffinitySaving(false);
     }
   };
 
@@ -1478,6 +1502,31 @@ export default function ProfilePage() {
                 />
               </div>
             )}
+
+            <fieldset
+              disabled={loading || affinitySaving || !Array.isArray(settings.sessionAffinityProviders)}
+              className="border-t border-border/50 pt-3"
+            >
+              <legend className="sr-only">Session Affinity</legend>
+              <p className="font-medium text-sm sm:text-base">Session Affinity</p>
+              <p className="text-xs sm:text-sm text-text-muted">
+                Keep each conversation on the same account while it’s available. The assignment expires after two hours of inactivity.
+              </p>
+              <p className="mt-2 text-xs font-medium text-text-muted">Enabled providers</p>
+              <div className="mt-1 flex flex-wrap gap-x-5 gap-y-2">
+                {Object.entries(SESSION_AFFINITY_PROVIDERS).map(([id, { label }]) => (
+                  <label key={id} className="inline-flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={Array.isArray(settings.sessionAffinityProviders) && settings.sessionAffinityProviders.includes(id)}
+                      onChange={(event) => updateSessionAffinityProviders(id, event.target.checked)}
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              {affinityError && <p role="alert" className="mt-2 text-sm text-red-600">{affinityError}</p>}
+            </fieldset>
 
             {/* Combo Round Robin */}
             <div className="flex items-start sm:items-center justify-between gap-4 pt-4 border-t border-border/50">

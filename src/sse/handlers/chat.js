@@ -236,13 +236,15 @@ async function routeChat(request, clientRawRequest, candidate) {
     });
   }
 
-  return runSingle(body, modelStr, branch, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey,
+    contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null,
+    candidate, branch, settings.sessionAffinityProviders);
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, candidate = null, branch = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, candidate = null, branch = null, affinityProviders = null) {
   if (candidate) {
     try {
       return await dispatchSingleModel(body, modelStr, clientRawRequest, request, apiKey, requestedModel, candidate, branch);
@@ -251,7 +253,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return refuseCandidate();
     }
   }
-  return dispatchSingleModel(body, modelStr, clientRawRequest, request, apiKey, requestedModel, null, null);
+  return dispatchSingleModel(body, modelStr, clientRawRequest, request, apiKey, requestedModel, null, null, affinityProviders);
 }
 
 // Opaque history and tool continuations belong to the account that produced them.
@@ -263,7 +265,7 @@ function textOnlyForAccountFallback(body) {
     Object.keys(message).every(key => ['role', 'content'].includes(key)));
 }
 
-async function dispatchSingleModel(body, modelStr, clientRawRequest, request, apiKey, requestedModel, candidate, branch) {
+async function dispatchSingleModel(body, modelStr, clientRawRequest, request, apiKey, requestedModel, candidate, branch, affinityProviders) {
   if (candidate && (branch.length > 16 || new Set(branch).size !== branch.length)) return refuseCandidate();
   const modelInfo = await getModelInfo(modelStr, candidate?.view.reads);
 
@@ -341,6 +343,11 @@ async function dispatchSingleModel(body, modelStr, clientRawRequest, request, ap
   }
 
   const { provider, model } = modelInfo;
+  let sessionAffinity;
+  if (Array.isArray(affinityProviders) && affinityProviders.includes(provider)) {
+    const { resolveSessionAffinity } = await import("../services/session-affinity.js");
+    sessionAffinity = await resolveSessionAffinity(provider, request, body);
+  }
   if (candidate && (!supportsBudgetProvider(clientRawRequest.endpoint, provider) ||
       (branch.length > 1 && provider === 'openai'))) return refuseCandidate();
   let routeProof = candidate ? await candidate.view.select(branch, { provider, model }) : null;
@@ -359,6 +366,7 @@ async function dispatchSingleModel(body, modelStr, clientRawRequest, request, ap
 
   while (true) {
     const credentialOptions = { requestedModel: requestedModel || model };
+    if (sessionAffinity) credentialOptions.sessionAffinity = sessionAffinity;
     if (candidate) {
       credentialOptions.accountedSettings = candidate.settings;
     }
@@ -461,6 +469,14 @@ async function dispatchSingleModel(body, modelStr, clientRawRequest, request, ap
           testStatus: "active"
         });
       },
+      onAffinitySuccess: credentials.affinityReplaceGeneration ? async () => {
+        if (request.signal.aborted) return;
+        try {
+          await sessionAffinity.replace(credentials.affinityReplaceGeneration, credentials.connectionId);
+        } catch {
+          log.warn("CHAT", `${provider} | session affinity update failed`);
+        }
+      } : null,
       onRequestSuccess: async () => {
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
