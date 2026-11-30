@@ -1054,6 +1054,74 @@ for (const optOut of [false, true]) {
     }, optOut ? {} : { fastPricing: true, monthly: '1122000' }));
 }
 
+for (const useCombo of [false, true]) {
+  if (!stage) test(`Codex meters encrypted agent messages through ${useCombo ? 'a Budget combo' : 'the direct Budget route'}`, () => {
+    const model = 'gpt-6.2-sol';
+    const target = useCombo ? 'Codex Agents' : `codex/${model}`;
+    const textBlock = { type: 'input_text', text: 'Subagent result' };
+    const encryptedBlock = { type: 'encrypted_content', encrypted_content: 'opaque-agent-message+/=' };
+    const content = [textBlock, encryptedBlock];
+    const monthly = '624000';
+    let missingInput = false;
+    const reply = () => sseReply([sseFrame({ type: 'response.completed', response: {
+      id: 'fixture', status: 'completed', usage: missingInput ? { output_tokens: 25 } :
+        { input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 25 },
+    } })])();
+
+    return codexFixture(async ({ request, rows, state, totals }) => {
+      if (useCombo) {
+        state.db.run('INSERT INTO combos VALUES (?, ?)', [target, JSON.stringify([`cx/${model}`])]);
+        state.db.run('UPDATE apiKeys SET accessAllow = ? WHERE id = ?', [JSON.stringify([target]), 'fixture-key']);
+      }
+      const send = blocks => postResponses(request({ model: target, input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue the task' }] },
+        { type: 'agent_message', author: 'fixture/worker', recipient: 'fixture/main', content: blocks },
+      ] }));
+
+      for (const invalid of [
+        { ...encryptedBlock, encrypted_content: '' },
+        { ...encryptedBlock, encrypted_content: 42 },
+        { type: 'encrypted_content', text: encryptedBlock.encrypted_content },
+        { ...encryptedBlock, text: 'unexpected field' },
+        { type: 'output_text', text: 'unsupported block' },
+      ]) {
+        const response = await send([textBlock, invalid]);
+        assert.equal(response.status, 400);
+        await response.text();
+      }
+      assert.equal(state.wire.length, 0);
+      assert.deepEqual(rows(), { attempts: [], terminals: [] });
+
+      for (const partial of [false, true]) {
+        missingInput = partial;
+        const response = await send(content);
+        const body = await response.text();
+        assert.equal(response.status, 200, body);
+        assert.match(body, /response.completed/);
+      }
+      assert.deepEqual(state.wire.map(({ body }) => [body.model, body.input.at(-1).content]),
+        [[model, content], [model, content]]);
+      const { attempts, terminals } = rows();
+      assert.deepEqual(attempts.map(({ keyId, model, price }) => [keyId, model, price.revision]),
+        [['fixture-key', model, priceBasis], ['fixture-key', model, priceBasis]]);
+      assert.deepEqual(terminals.map(({ amount, known, unknown, estimated, provenance }) => [
+        amount, Object.fromEntries(known.map(({ category, count }) => [category, count])), unknown, estimated, provenance,
+      ]), [
+        [codexFixtureLimit, { input: 60, cached: 40, output: 25 }, [], undefined, 'provider-reported'],
+        ['250000', { output: 25 }, ['cached', 'input'], undefined, 'unknown/defaulted'],
+      ]);
+      assert.deepEqual(state.db.all('SELECT attempt_id FROM accounting_terminals_v1 ORDER BY attempt_id').map(row => row.attempt_id),
+        attempts.map(attempt => attempt.attemptId).sort());
+      assert.equal(totals().monthly, monthly);
+      const denied = await send(content);
+      assert.equal(denied.status, 503);
+      await denied.text();
+      assert.equal(state.wire.length, 2);
+      assert.deepEqual(rows().terminals, terminals);
+    }, { monthly, reply });
+  });
+}
+
 if (!stage) test('Codex compact JSON and native trigger are metered before resume, and exhaustion sends no POST', () => {
   let compaction = true;
   const checkpoint = { id: 'cmp_fixture', type: 'compaction', encrypted_content: 'opaque-fixture' };
