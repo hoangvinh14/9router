@@ -1538,6 +1538,72 @@ if (stage === undefined) {
   });
 
 
+  for (const members of [['cx/gpt-6.2-sol'], ['Codex Nested', 'cx/gpt-reserve']]) {
+    test(`Codex Responses meters a Budget combo with members ${members.join(', ')}`, () =>
+      codexFixture(async ({ state, request, rows, totals }) => {
+        state.db.run('INSERT INTO combos VALUES (?, ?)', ['Codex Combo', JSON.stringify(members)]);
+        state.db.run('INSERT INTO combos VALUES (?, ?)', ['Codex Nested', '["cx/gpt-6.2-sol"]']);
+        const send = () => postResponses(request({ model: 'Codex Combo' }));
+        assert.equal((await send()).status, 503, 'the key must explicitly allow the combo');
+        state.db.run('UPDATE apiKeys SET accessAllow = ? WHERE id = ?', ['["Codex Combo"]', 'fixture-key']);
+        assert.equal((await postResponses(request())).status, 503, 'combo access does not grant direct access');
+        assert.equal(state.wire.length, 0);
+
+        const response = await send();
+        assert.equal(response.status, 200);
+        assert.match(await response.text(), /response.completed/);
+        assert.deepEqual(state.wire.map(({ body }) => body.model), ['gpt-6.2-sol']);
+        assert.deepEqual(rows().attempts.map(({ keyId }) => keyId), ['fixture-key']);
+        assert.deepEqual(rows().terminals.map(({ amount }) => amount), [codexFixtureLimit]);
+        assert.equal(totals().monthly, codexFixtureLimit);
+
+        assert.equal((await send()).status, 503);
+        assert.equal(state.wire.length, 1, 'an exhausted combo cannot send or advance to another member');
+        assert.equal(rows().terminals.length, 1);
+      }));
+  }
+
+  test('Codex round-robin combo charges the selected model to the same Budget key', () =>
+    codexFixture(async ({ state, request, rows, totals }) => {
+      const combo = 'Codex Rotation';
+      state.db.run('INSERT INTO combos VALUES (?, ?)', [combo, '["cx/gpt-reserve","cx/gpt-6.2-sol"]']);
+      state.db.run('UPDATE apiKeys SET accessAllow = ? WHERE id = ?', [JSON.stringify([combo]), 'fixture-key']);
+      state.db.run('UPDATE settings SET data = ? WHERE id = 1', [JSON.stringify({
+        rtkEnabled: false, comboStrategies: { [combo]: { fallbackStrategy: 'round-robin' } },
+        comboStickyRoundRobinLimit: 1,
+      })]);
+      const send = () => postResponses(request({ model: combo }));
+      for (const model of ['gpt-reserve', 'gpt-6.2-sol']) {
+        const response = await send();
+        assert.equal(response.status, 200);
+        assert.match(await response.text(), /response.completed/);
+        assert.equal(state.wire.at(-1).body.model, model);
+      }
+      assert.equal((await send()).status, 503);
+      assert.equal(state.wire.length, 2);
+      assert.deepEqual(rows().terminals.map(({ amount }) => amount), ['0', codexFixtureLimit]);
+      assert.equal(totals().monthly, codexFixtureLimit);
+    }));
+
+  test('Codex combo membership changed after intent blocks upstream dispatch', () => {
+    let changeCombo;
+    return codexFixture(async ({ state, request, rows, path }) => {
+      state.db.run('INSERT INTO combos VALUES (?, ?)', ['Codex Combo', '["cx/gpt-6.2-sol"]']);
+      state.db.run('UPDATE apiKeys SET accessAllow = ? WHERE id = ?', ['["Codex Combo"]', 'fixture-key']);
+      const peer = new DatabaseSync(path);
+      try {
+        changeCombo = () => peer.prepare('UPDATE combos SET models = ? WHERE name = ?')
+          .run('["cx/gpt-reserve"]', 'Codex Combo');
+        assert.equal((await postResponses(request({ model: 'Codex Combo' }))).status, 503);
+        assert.equal(state.wire.length, 0);
+        assert.equal(rows().attempts.length, 1);
+        assert.equal(rows().terminals.length, 0);
+      } finally { peer.close(); }
+    }, { onCheckpoint(point) {
+      if (point === 'after-intent-commit') changeCombo();
+    } });
+  });
+
   test('Responses HTTP handler binds the selected Codex account and persists spend', () => {
     let changeAfterIntent;
     return codexFixture(async ({ state, rows, reopen, path, request }) => {

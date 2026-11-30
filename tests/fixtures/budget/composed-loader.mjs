@@ -69,6 +69,10 @@ export function resolve(specifier, context, nextResolve) {
   if (parent === chat && realAppImports.has(specifier)) {
     return nextResolve(root + realAppImports.get(specifier), context);
   }
+  if (specifier === 'open-sse/providers/registry/index.js' ||
+      (parent === root + 'open-sse/services/model.js' && specifier === '../providers/registry/index.js')) {
+    return nextResolve(`data:text/javascript,import codex from '${root}open-sse/providers/registry/codex.js';export default [codex];`, context);
+  }
   if (parent === chat && specifier === '../services/auth.js') return nextResolve(auth, context);
   if (parent === chat && specifier === '../services/antigravityQuota.js') return nextResolve(stub, context);
   if (parent === auth && accountAliases.has(specifier)) return nextResolve(accountAliases.get(specifier), context);

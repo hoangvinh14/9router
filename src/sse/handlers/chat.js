@@ -342,7 +342,7 @@ async function dispatchSingleModel(body, modelStr, clientRawRequest, request, ap
 
   const { provider, model } = modelInfo;
   if (candidate && (!supportsBudgetProvider(clientRawRequest.endpoint, provider) ||
-      (branch.length > 1 && ['codex', 'openai'].includes(provider)))) return refuseCandidate();
+      (branch.length > 1 && provider === 'openai'))) return refuseCandidate();
   let routeProof = candidate ? await candidate.view.select(branch, { provider, model }) : null;
 
   // Routing shown in the unified "▶" line (client model → provider/model)
