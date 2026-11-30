@@ -223,7 +223,11 @@ On the budgeted Codex OAuth route, the router meters native Responses and Respon
 
 **Usage → Overview** includes settled Budget attempts alongside ordinary history. The API key view groups by stable key ID and shows one Cost column. Expanded rows show recorded Budget spend and usage quality. **Budget week** and **Budget month** use the same Ho Chi Minh City boundaries as the Budget tab. The scoped Usage API returns the Budget amount in exact nanoUSD and reports when the ledger cannot be read.
 
-Build the Linux amd64 internal image with `--build-arg ACCOUNTING_EDITION=internal` and `--build-arg NODE_IMAGE=<digest-pinned Node 24 Alpine image>`. Stop the old container and start with the same data volume and `DATA_DIR`. On the first upgrade the image creates a full snapshot under `before-budget-*/data.sqlite`, runs the existing SQLite migrations, and adds the empty budget tables. Restarting checks the schema and keeps existing policy, key lifecycle, and spend. Startup uses the data volume alone. The [offline companion](../docker/internal-accounting-operator.Dockerfile) can still prepare and check volumes.
+### Docker build and Budget storage
+
+Build the Linux amd64 internal image with `docker build -t 9router .`. The Dockerfile defaults to internal accounting on Node 24 Alpine. Pass `--build-arg ACCOUNTING_EDITION=release` to build the release edition. The Docker publishing workflow selects the release edition on Node 22 Alpine.
+
+Stop the old container and start with the same data volume and `DATA_DIR`. On the first upgrade the image creates a full snapshot under `before-budget-*/data.sqlite`, runs the existing SQLite migrations, and adds the empty budget tables. Restarting checks the schema and keeps existing policy, key lifecycle, and spend. Startup uses the data volume alone. The [offline companion](../docker/internal-accounting-operator.Dockerfile) can still prepare and check volumes.
 
 For an instance using SQL.js budget storage, set `NINEROUTER_SQLJS_ACCOUNTING=1` on both the offline companion and the internal app. Use a fresh SQL.js database or a snapshot from that adapter. Keep native WAL volumes on a native adapter.
 

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-ARG NODE_IMAGE=node:22.23.4-alpine
+ARG NODE_IMAGE=node:24.21.0-alpine
 ARG ALPINE_MIRROR=dl-cdn.alpinelinux.org
 ARG NPM_REGISTRY=https://registry.npmjs.org/
 ARG APP_VERSION=unknown
@@ -31,7 +31,7 @@ RUN --mount=type=cache,target=/root/.npm \
 
 COPY . ./
 # The internal edition prepares the installed budget schema before serving.
-ARG ACCOUNTING_EDITION=release
+ARG ACCOUNTING_EDITION=internal
 RUN case "$ACCOUNTING_EDITION" in \
       release) ;; \
       internal) test "$(node -p 'process.versions.node.split(".")[0]')" = 24 ;; \
