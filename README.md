@@ -1296,15 +1296,17 @@ docker run -d \
 
 → Open http://localhost:20128
 
-**Build from source (dev):**
+**Build from source:**
+
+From the repository root, build the production image. Docker defaults to internal API key Budget support on Node 24 Alpine.
 
 ```bash
-git clone https://github.com/decolua/9router.git
-cd 9router/app
 docker build -t 9router .
 docker run -d --name 9router -p 20128:20128 \
   -v "$HOME/.9router:/app/data" -e DATA_DIR=/app/data 9router
 ```
+
+See [Docker build and Budget storage](docs/ARCHITECTURE.md#docker-build-and-budget-storage) for the release build option and SQLite upgrade behavior.
 
 **Container defaults:**
 
