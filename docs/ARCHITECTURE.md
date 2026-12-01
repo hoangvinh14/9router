@@ -255,6 +255,8 @@ Budgeted Codex requests support native Responses Lite on models that use it. Cli
 
 For Pi and other Chat Completions clients, the budgeted Codex OAuth route (`cx/<model>`) accepts a positive integer `max_tokens` for compatibility. Codex OAuth offers no per-request output cap, so the response can exceed that value. If a workflow requires a hard cap, select a supported model on the OpenAI API-key route. OpenAI applies the limit through `max_completion_tokens`. [Codex OAuth dispatch](../src/lib/accounting/codex-dispatch-context.js) · [OpenAI API-key dispatch](../src/lib/accounting/openai-dispatch-context.js)
 
+Pi can send `prompt_cache_retention: "24h"` in interactive sessions. The budgeted Codex OAuth Chat Completions route accepts this hint at ingress and forwards `prompt_cache_key` when present. Codex OAuth controls the cache lifetime.
+
 For budgeted Codex Chat Completions, a native incomplete terminal with reason `max_output_tokens` produces the Chat finish reason `length`. The `content_filter` reason passes through. An interruption or unrecognized cutoff returns HTTP 502 for JSON clients or an error event for streaming clients. The router settles eligible usage from the native terminal before returning the converted result.
 
 For Codex Responses, a successful HTTP 200 can carry SSE without a Content-Type header. Accounting validates the native events and settles usage from a valid terminal event.
