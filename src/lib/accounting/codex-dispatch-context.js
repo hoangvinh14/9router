@@ -153,9 +153,10 @@ async function inlineRemoteImages(body, signal) {
 }
 
 function chatInput(model, body) {
-  // Codex OAuth rejects output limits. Accept the Chat client hint at ingress only.
-  const { max_tokens: maxTokens, ...request } = body;
+  // Accept Pi's Chat client hints before translating to Codex OAuth.
+  const { max_tokens: maxTokens, prompt_cache_retention: cacheRetention, ...request } = body;
   if ((maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1)) ||
+      (cacheRetention !== undefined && cacheRetention !== '24h') ||
       Object.keys(request).some(key => !chatFields.has(key)) ||
       (body.stream !== undefined && typeof body.stream !== 'boolean') ||
       (body.stream_options !== undefined && (body.stream !== true || !body.stream_options ||
