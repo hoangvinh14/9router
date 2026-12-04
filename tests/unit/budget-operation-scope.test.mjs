@@ -149,3 +149,28 @@ test('operation results cannot export handles, promises, accessors or unsafe num
   }
   await new Promise(resolve => setImmediate(resolve));
 });
+
+const readDefinition = { read: { method: 'get', sql: 'SELECT amount FROM scoped_fixture' } };
+
+test('scope copies ordinary SQL payloads with canonical shape and size bounds', () => {
+  const source = { z: { count: -0 }, a: ['"\\\n\uD800'] };
+  const execute = factory({ get: () => source }, readDefinition);
+  const copied = execute(scope => scope.read());
+  assert.deepEqual(Object.keys(copied), ['a', 'z']);
+  assert.deepEqual(copied, { a: source.a, z: { count: 0 } });
+  copied.a.push('detached');
+  assert.equal(source.a.length, 1);
+
+  const largeString = '\\'.repeat(32769);
+  assert.equal(execute(() => largeString), largeString);
+  assert.deepEqual(execute(() => ['\\'.repeat(16382)]), ['\\'.repeat(16382)]);
+  assert.throws(() => execute(() => ['\\'.repeat(16383)]), unavailable);
+  assert.throws(() => execute(() => new Array(2)), unavailable);
+  assert.throws(() => execute(() => ({ amount: [Number.MAX_SAFE_INTEGER + 1] })), unavailable);
+});
+
+test('canonical fallback for exotic SQL payloads still validates nested numbers', () => {
+  const result = new Proxy({ amount: [Number.MAX_SAFE_INTEGER + 1] }, {});
+  const execute = factory({ get: () => result }, readDefinition);
+  assert.throws(() => execute(scope => scope.read()), unavailable);
+});
